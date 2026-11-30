@@ -1,12 +1,12 @@
 # gfx936 BF16 NT prefill 的 WASP 优化
 
-截至 2026-11-26，范围为本工作区的 grouped GEMM、`M ≥ 2048`。当前实例 `7000` 使用 producer-A、双缓冲、consumer B 的硬件 cache swizzle、分块 LDS 重排和 BF16 宽写。WASP 在启动时选择 CTA 遍历、consumer B 的预取节奏、尾批切分和写回调度。11 月 20 日全量表还使用了多版 consumer 预取节奏和 CTA 同步。表中各行的吞吐属于对应的实验二进制。[当前启动入口](instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp) · [310 行冻结路由](../../../../ggemm/prefill_all310_four_producers_gpu6_20261120/frozen_routes.csv)
+截至 2026-11-30，范围为本工作区的 grouped GEMM、`M ≥ 2048`。当前实例 `7000` 使用 producer-A、双缓冲、consumer B 的硬件 cache swizzle、分块 LDS 重排和 BF16 宽写。WASP 在启动时选择 CTA 遍历、consumer B 的预取节奏、尾批切分和写回调度。11 月 20 日全量表还使用了多版 consumer 预取节奏和 CTA 同步。表中各行的吞吐属于对应的实验二进制。[当前启动入口](instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp) · [310 行冻结路由](../../../../ggemm/prefill_all310_four_producers_gpu6_20261120/frozen_routes.csv)
 
 ## 当前实例 7000 怎么运行
 
 | 环节 | 当前实现 |
 |---|---|
-| 分派 | 顶层 selector 根据 gfx936、BF16 NT、统一且非空的分组、packed 输入约定和尺寸边界选择 WASP。进入 WASP 后才根据 G/M/N/K 计算 group swizzle。默认每个 256×256 输出 tile 启动一个 CTA。A0705 和 A0921 还会根据当前 stream 的可用 CU 数选择是否把尾批四等分。[selector](../../../include/ck_tile/ops/gemm/grouped_gemm_selector.hpp#L365) · [WASP 启动](instances/grouped_gemm_impl.hpp#L1072) |
+| 分派 | 顶层 selector 根据 gfx936、BF16 NT、统一且非空的分组、packed 输入约定和尺寸边界选择 WASP。进入 WASP 后按 256×256 输出 tile 数选择遍历。N tile 数至多 12 时线性遍历，超过 12 时按宽 8 蛇形遍历。两种方式均沿 tile 数较少的轴连续，同长时选 N。默认每个 256×256 输出 tile 启动一个 CTA。A0705 和 A0921 还会根据当前 stream 的可用 CU 数选择是否把尾批四等分。[selector](../../../include/ck_tile/ops/gemm/grouped_gemm_selector.hpp#L365) · [WASP 启动](instances/grouped_gemm_impl.hpp#L1072) |
 | 搬运 | 主批 CTA 每 stage 计算 256×256×64。4 个 producer 各搬 A 的 64×64，直接 GM→LDS。两个 K64 槽各 32 KiB。8 个 consumer 各负责 256M×32N，从 LDS 读 A，自己将 B 从 GM 预取到两套 VGPR。B 的 SRD 在每个 tile 入口构造，producer-A 的 SRD 关闭硬件 cache swizzle。producer 的 8 个 lane 地址在 tile 入口计算，K 循环用标量偏移推进。[A 地址与搬运](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L615) · [B 寄存器和分工](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1593) |
 | 稳态 K 循环 | 每个 K64 分为两次 K32 计算。两组 consumer 采用 C/C′ 错相，每个 wave 在 Q0 和 Q2 分批发出下一 stage 的 4 条 B load。默认 **0+4**，十四个已测的 G/M/N/K 组合采用 **1+3** 或 **2+2**。已知共同 K 是 128 的正整数倍时，producer 按两个 LDS 槽展开，两组 consumer 只在首末 stage 做 mid，每个 stage 都做 end。其余情况每轮保留 mid 和 end。consumer 用 `vmcnt` 等待自己的 B 到达 VGPR，producer 在 end 前等下一槽 A 的 DMA 完成。[consumer 的 Q0/Q2](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1016) · [producer 的等待](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1539) |
 | 输出 | 每个 consumer 按 16 行把 FP32 累加值做 RNE 转换并写入自己的 4 KiB LDS 区域。每满 64×32 个 BF16，wave 按输出行序读回并做 4 次 128 位宽写。完整的 256×32 共 16 次 wave 级宽写。8 个 consumer 共用 32 KiB，每个 wave 独占其中一段。[LDS 微块与向量写出](grouped_gemm_wasp_epilogue.hpp#L126) |
@@ -114,7 +114,7 @@ A1163 的整核 `SQ_LDS_BANK_CONFLICT` 从 **14,155,776 降到 0**，两版 `SQ_
 
 ## 其他实验与默认实现的关系
 
-- **固定 K 或固定 M/N/K 的专用版本**把完整 tile 的 K 循环次数编成常量。部分 8×10、16×5 版本还用 `grid.y` 区分 GEMM。11 月 20 日全量表中，`k1536_8x10`、`k2048_16x5`、`k7168_8x10` 分别用于 8、3、2 个 shape。实例 `7000` 能重现这些 tile 顺序，K 循环次数仍从设备描述符取得。[专用版本说明](../../../../ggemm/prefill_recover_gpu6_20261119/REPORT.md) · [逐行选型](../../../../ggemm/prefill_all310_four_producers_gpu6_20261120/frozen_routes.csv) · [当前 K 循环入口](../../../include/ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp#L1412)
+- **固定 K 或固定 M/N/K 的专用版本**把完整 tile 的 K 循环次数编成常量。部分 8×10、16×5 版本还用 `grid.y` 区分 GEMM。11 月 20 日全量表中，`k1536_8x10`、`k2048_16x5`、`k7168_8x10` 分别用于 8、3、2 个 shape。这些是当时实验表的遍历配置。当前实例 `7000` 按 M/N tile 数选择遍历，从设备描述符取得 K 循环次数。[专用版本说明](../../../../ggemm/prefill_recover_gpu6_20261119/REPORT.md) · [逐行选型](../../../../ggemm/prefill_all310_four_producers_gpu6_20261120/frozen_routes.csv) · [当前 K 循环入口](../../../include/ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp#L1412)
 
 - **Producer-A 的地址拆分**和 consumer 可以分别开关。固定 consumer 已开，producer 拆分后打开 swizzle，A1163 为 333.61 TFLOPS（原版 324.28），A1178 为 291.91（原版 303.39）。这两组结果支持逐配置判断。[Producer 的 OFF/ON 对照](../../../../ggemm/wasp_producer_a_swizzle_gpu6_20261117/REPORT.md)
 - **首条 MMAC 共享零**用于历史四组合基线，让各输出的第一条 MMAC 共用零加数。当前源码在 consumer 分支执行 `acc = AccTile{}`。另测过把两个累加结果软件打包成 BF16，A1177 的零冲突版整核吞吐与原版相差 0.02%–0.05%。[四组合基线](../../../../ggemm/prefill_baseline_0p4_gpu6_20261119/REPORT.md) · [当前清零位置](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1571) · [打包实验](../../../../ggemm/wasp_a_bf16_pack_a1177_gpu6_20261119/REPORT.md)

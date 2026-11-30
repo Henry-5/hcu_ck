@@ -131,78 +131,24 @@ constexpr int grouped_gemm_wasp_main_tiles(int tiles, int cus)
     return remaining <= cus / 4 ? tiles - remaining : tiles;
 }
 
-namespace grouped_gemm_wasp_detail {
-struct Rule
-{
-    int m, n, k;
-    GroupedGemmWaspTraversal traversal;
-    int groups[8];
-};
-// M, N, K, {group_m, group_n, m_fast, snake}, and applicable G values.
-inline constexpr Rule exceptions[] = {
-    {2048, 256, 512, {8, 1, true, false}, {64}},
-    {4096, 256, 512, {16, 1, true, false}, {64}},
-    {8192, 256, 512, {32, 1, true, false}, {64}},
-    {16384, 256, 512, {64, 1, true, false}, {64}},
-    {4096, 4096, 1024, {8, 16, true, true}, {16, 32, 64, 128}},
-    {8192, 4096, 1024, {32, 8, false, true}, {16}},
-    {4096, 4096, 1536, {8, 16, true, true}, {4, 6, 8, 12, 16, 24, 32, 48}},
-    {8192, 4096, 1536, {8, 16, true, true}, {4, 6, 8, 12, 16, 24, 32, 48}},
-    {16384, 4096, 1536, {8, 10, false, false}, {4, 6, 8, 12, 16, 24, 32, 48}},
-    {4096, 4096, 2048, {16, 8, false, true}, {8, 16, 32, 64}},
-    {8192, 4096, 2048, {32, 8, false, true}, {8, 64}},
-    {4096, 6144, 2048, {8, 24, true, true}, {8}},
-    {4096, 6144, 2048, {16, 5, false, false}, {16, 32, 64}},
-    {8192, 6144, 2048, {8, 24, true, true}, {8, 16, 32, 64}},
-    {16384, 6144, 2048, {8, 24, true, true}, {8}},
-    {4096, 7168, 2048, {8, 28, true, true}, {32, 96}},
-    {4096, 7168, 2048, {16, 8, false, true}, {8, 16}},
-    {8192, 7168, 2048, {32, 8, false, true}, {8, 12, 16, 24, 32, 48, 64, 96}},
-    {16384, 7168, 2048, {64, 8, false, true}, {8, 12}},
-    {2048, 5120, 2304, {1, 20, false, false}, {12, 48, 96}},
-    {4096, 5120, 2304, {1, 20, false, false}, {48, 96}},
-    {8192, 7168, 3072, {32, 8, false, true}, {12}},
-    {4096, 2048, 4096, {16, 8, false, true}, {16, 32, 64, 128}},
-    {8192, 2048, 4096, {32, 8, false, true}, {16}},
-    {2048, 3072, 4096, {1, 12, false, false}, {6, 12, 16, 32}},
-    {4096, 3072, 4096, {16, 8, false, true}, {4}},
-    {4096, 4096, 4096, {16, 8, false, true}, {8, 16, 32, 64}},
-    {8192, 4096, 4096, {32, 8, false, true}, {8, 64}},
-    {4096, 4608, 5120, {1, 18, false, false}, {48, 96}},
-    {4096, 4096, 6144, {8, 16, true, true}, {8, 16, 32, 64}},
-    {8192, 4096, 6144, {8, 16, true, true}, {8, 16, 32, 64}},
-    {16384, 4096, 6144, {8, 16, true, true}, {8}},
-    {2048, 4096, 7168, {8, 8, false, true}, {8, 12, 16, 24, 32, 48, 64, 96}},
-    {4096, 4096, 7168, {16, 8, false, true}, {8, 12, 16, 24, 32, 48, 64, 96}},
-    {8192, 4096, 7168, {8, 16, true, true}, {12, 16, 24, 32}},
-    {8192, 4096, 7168, {32, 8, false, true}, {8, 48, 64, 96}},
-    {16384, 4096, 7168, {8, 10, false, false}, {8, 12}},
-    {2048, 6144, 7168, {8, 8, false, true}, {12, 24, 48, 96}},
-    {4096, 6144, 7168, {8, 24, true, true}, {12, 24}},
-    {8192, 6144, 7168, {8, 24, true, true}, {12}},
-};
-} // namespace grouped_gemm_wasp_detail
-
-// gfx936 BF16 NT producer-A, 256x256 CTA. The measured exceptions reproduce
-// the traversal of the selected four-producer configuration for each of the
-// 310 prefill cases (2026-11-20). Unmeasured shapes use the shorter tile axis first.
+// gfx936 BF16 NT prefill uses 256x256 output tiles. The shorter axis varies
+// fastest (N on ties). Above 12 N tiles, alternate the slow-axis direction
+// between consecutive width-8 bands.
 constexpr GroupedGemmWaspTraversal
 make_grouped_gemm_wasp_traversal(int groups, GroupedGemmWaspShape shape)
 {
     const auto [m, n, k] = shape;
     if(groups <= 0 || m < 2048 || n <= 0 || k <= 0)
         return {};
+
     const int mt = 1 + (m - 1) / 256;
     const int nt = 1 + (n - 1) / 256;
-    for(const auto& rule : grouped_gemm_wasp_detail::exceptions)
-    {
-        if(rule.m == m && rule.n == n && rule.k == k)
-            for(const int group_count : rule.groups)
-                if(group_count == groups)
-                    return rule.traversal;
-    }
-    return mt < nt ? GroupedGemmWaspTraversal{mt, 1, true, false}
-                   : GroupedGemmWaspTraversal{1, nt, false, false};
+    if(nt <= 12)
+        return mt < nt ? GroupedGemmWaspTraversal{mt, 1, true, false}
+                       : GroupedGemmWaspTraversal{1, nt, false, false};
+
+    return mt < nt ? GroupedGemmWaspTraversal{8, nt, true, true}
+                   : GroupedGemmWaspTraversal{mt, 8, false, true};
 }
 
 } // namespace ck_tile

@@ -8,15 +8,26 @@
 int main()
 {
     using ck_tile::make_grouped_gemm_wasp_traversal;
-    constexpr ck_tile::GroupedGemmWaspShape shape{4096, 6144, 2048};
-    constexpr auto band = make_grouped_gemm_wasp_traversal(8, shape);
-    constexpr auto packet = make_grouped_gemm_wasp_traversal(16, shape);
-    constexpr auto fallback = make_grouped_gemm_wasp_traversal(5, shape);
-    static_assert(band.m_fast && band.snake && band.group_m == 8);
-    constexpr auto turn = band.tile_at(8 * 24, 16, 24);
-    static_assert(turn.m == 8 && turn.n == 23);
-    static_assert(!packet.m_fast && !packet.snake && packet.group_m == 16 && packet.group_n == 5);
-    static_assert(fallback.m_fast && !fallback.snake);
+    constexpr auto m_linear = make_grouped_gemm_wasp_traversal(4, {2048, 3072, 512});
+    static_assert(m_linear.m_fast && !m_linear.snake && m_linear.group_m == 8 &&
+                  m_linear.group_n == 1);
+    // Both extents round up to 12 tiles, so N wins the tie even though M < N.
+    constexpr auto n_linear = make_grouped_gemm_wasp_traversal(4, {3071, 3072, 512});
+    static_assert(!n_linear.m_fast && !n_linear.snake && n_linear.group_m == 1 &&
+                  n_linear.group_n == 12);
+
+    constexpr auto m_band = make_grouped_gemm_wasp_traversal(16, {4096, 6144, 2048});
+    static_assert(m_band.m_fast && m_band.snake && m_band.group_m == 8 && m_band.group_n == 24);
+    constexpr auto m_turn = m_band.tile_at(8 * 24, 16, 24);
+    static_assert(m_turn.m == 8 && m_turn.n == 23);
+    // The first extra N element starts a thirteenth tile. The last band has width 5.
+    constexpr auto n_band = make_grouped_gemm_wasp_traversal(4, {3328, 3073, 512});
+    static_assert(!n_band.m_fast && n_band.snake && n_band.group_m == 13 && n_band.group_n == 8);
+    constexpr auto n_turn = n_band.tile_at(13 * 8, 13, 13);
+    constexpr auto last   = n_band.tile_at(13 * 13 - 1, 13, 13);
+    static_assert(n_turn.m == 12 && n_turn.n == 8 && last.m == 0 && last.n == 12);
+    constexpr auto long_k = make_grouped_gemm_wasp_traversal(8, {16384, 4096, 7168});
+    static_assert(!long_k.m_fast && long_k.snake && long_k.group_m == 64 && long_k.group_n == 8);
     static_assert(make_grouped_gemm_wasp_traversal(8, {}).group_m == 0);
     static_assert(make_grouped_gemm_wasp_traversal(8, {256, 6144, 2048}).group_m == 0);
 
@@ -59,6 +70,7 @@ int main()
     static_assert(grouped_gemm_wasp_main_tiles(101, 80) == 101);
     // Start inside one GEMM and verify all four quadrants on either side
     // of a group boundary, including a partial 2D traversal packet.
+    constexpr ck_tile::GroupedGemmWaspTraversal packet{16, 5, false, false};
     constexpr ck_tile::GroupedGemmWaspTileRange tail{19 * 24 - 1, 19, 24};
     for(int block = 0; block < 12; ++block)
     {
