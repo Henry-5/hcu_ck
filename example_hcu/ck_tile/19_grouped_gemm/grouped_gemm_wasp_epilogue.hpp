@@ -3,41 +3,11 @@
 //
 // Epilogue for the WASP (warp-specialized producer / consumer) NT pipeline.
 //
-// Ported line by line from the standalone warp-specialized reference
-// implementation (`gemm_epilogue_writeback_via_lds_pc`).
-//
-// WHY THIS IS THE POINT OF THE PORT
-// ---------------------------------
-// The native MMAC output puts one lane's four results at columns
-// {q, q+4, q+8, q+12} across 16 rows (q = lane >> 4), so direct scalar stores
-// never coalesce: measured 33.2M VL1 write requests on m=8100 vs
-// hipBLASLt's 8.4M, and because two CTAs overlap per CU that write flood
-// congests TA/TC for the WHOLE kernel. Staging each 128-row slice through the
-// (by then idle) 64 KB of LDS and reading it back with a wave-64-covers-
-// 4-rows-x-128B layout turns 128 scalar stores into 16 vector stores per wave:
-// write requests 33.2M -> ~1M, measured 1.100 ms / 247 TF -> 0.852 ms / 319 TF.
-//
-// WHAT THIS EPILOGUE MUST DO THAT CShuffleEpilogue CANNOT
-// ------------------------------------------------------
-//   1. ROLE AWARE. Only the 8 consumer waves (warp id >= 4) own output. The 4
-//      producer waves fall straight through. CShuffle's kBlockSize is
-//      MWave*NWave*warp_size = 512 and its thread-raked tile distribution
-//      indexes by warp id, so waves 8..11 of a 768 thread workgroup would
-//      compute out-of-range coordinates.
-//   2. BARRIER FREE. CShuffle emits several unconditional block_sync_lds()
-//      (s_waitcnt lgkmcnt(0) + s_barrier) -- see cshuffle_epilogue.hpp:881,
-//      883, 900, 917, 934, 944, 965. A workgroup barrier the producer waves
-//      never reach deadlocks, so this epilogue uses per-wave LDS slabs and only
-//      the LDS drain it actually needs. The cross-tile drain lives at the
-//      PIPELINE's entry instead (block_sync_lds()), where both roles arrive.
-//
-// LDS: 8 consumer waves x 8 KB (128 rows x 32 columns x 2 B) = the pipeline's
-// whole 64 KB buffer, reused after the K loop drains. GetSmemSize() is 0 so the
-// framework's max(GemmPipeline, EpiloguePipeline) keeps the pipeline's 65536.
-//
-// STAGE 3 of the port (see the pipeline header for stages 1-2): the writeback
-// itself. Correctness and the coalescing win are in place; note the default
-// LDS_XOR below is what removes the store-side bank conflicts.
+// A consumer wave owns 256x32 outputs or 128x32 in a tail quadrant. MMAC gives each lane four BF16
+// destinations four columns apart. Stage completed M16 stripes into a private
+// 64x32 slab and reload them as contiguous eight-element output vectors.
+// The first A slot holds one 4 KiB slab per consumer, for either tile size.
+// The pipeline synchronizes slot reuse; all epilogue waits are wave local.
 #pragma once
 
 #include "ck_tile/core.hpp"
@@ -88,35 +58,22 @@ struct GroupedGemmWaspStoreEpilogue
     // ------------------------------------------------------------------
     // Geometry, mirroring EpiCoalescePC<WARP_N=32>.
     // ------------------------------------------------------------------
-    static constexpr ck_tile::index_t kWaveM = 256;   // rows per consumer wave
+    static constexpr ck_tile::index_t kWaveM = Pipeline::BlockGemmShape::kM;
     static constexpr ck_tile::index_t kWaveN = 32;    // columns per consumer wave
 
-    static constexpr int kEpiHalvesPerWarp = 2;       // 128-row slabs, two passes
-    static constexpr int kEpiElemsPerLane   = 8;      // 16 B per lane per store
-
-    static constexpr int kColsPerRow     = kWaveN / kEpiElemsPerLane;      // 4
-    static constexpr int kLog2ColsPerRow = 2;                             // log2(4)
-    static constexpr int kRowsPerPass    = 64 / kColsPerRow;              // 16
-
-    static constexpr ck_tile::index_t kRowsPerHalf = kWaveM / kEpiHalvesPerWarp;   // 128
-    static constexpr int kPasses = kRowsPerHalf / kRowsPerPass;                    // 8
-
-    static constexpr int kSubN        = kWaveN / 16;                  // 2 n sub-tiles
-    static constexpr int kSubMPerHalf = kRowsPerHalf / 16;            // 8 m sub-tiles
-
-    static constexpr int kLdsRowBytes = kWaveN * sizeof(ODataType);   // 64
+    static constexpr int kChunkRows = 64;
+    static constexpr int kEpiElemsPerLane = 8;
+    static constexpr int kColsPerRow = kWaveN / kEpiElemsPerLane;
+    static constexpr int kRowsPerPass = 64 / kColsPerRow;
+    static constexpr int kPasses = kChunkRows / kRowsPerPass;
+    static constexpr int kSubN = kWaveN / 16;
+    static constexpr int kStripesPerChunk = kChunkRows / 16;
+    static constexpr int kLdsRowBytes = kWaveN * sizeof(ODataType);
     static constexpr int kLdsVectorBytes = 8;
-    static constexpr int kLdsVectorsPerRow = kLdsRowBytes / kLdsVectorBytes;
-    static constexpr ck_tile::index_t kSlabBytesPerWave =
-        kRowsPerHalf * kWaveN * sizeof(ODataType);                    // 8192
-
-    static_assert(kColsPerRow == 4 && kRowsPerPass == 16 && kPasses == 8, "epilogue geometry");
-    static_assert(kLdsVectorsPerRow == 8, "the epilogue expects eight 8-byte chunks per row");
-    // One half consumes kSubMPerHalf x kSubN = 16 accumulator slots; the two
-    // halves together must cover the whole 16 x 2 = 32 slot wave tile.
-    static_assert(kEpiHalvesPerWarp * kSubMPerHalf * kSubN ==
-                      AccTile::kMIters * AccTile::kNIters,
-                  "the two halves must cover the whole accumulator tile");
+    static constexpr int kSlabBytesPerWave = kChunkRows * kLdsRowBytes;
+    static_assert(kColsPerRow == 4 && kPasses == 4 && AccTile::kNIters == kSubN);
+    static_assert(AccTile::kMIters * 16 == kWaveM && kWaveM % kChunkRows == 0);
+    static_assert(kSlabBytesPerWave * Pipeline::kNumConsumerWaves <= Pipeline::kAStageBytes);
 
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetVectorSizeC()
     {
@@ -163,140 +120,144 @@ struct GroupedGemmWaspStoreEpilogue
 #endif
     }
 
-    // ------------------------------------------------------------------
-    // Keep the 8-byte XOR-swizzle used by the HIPC epilogue so the LDS reload
-    // produces output-order vectors directly, without a VGPR permutation.
-    // ------------------------------------------------------------------
-    CK_TILE_DEVICE static int LdsOffset(int row_in_slab, int col)
+    // In each 16-row microtile, consecutive 8 B vectors occupy separate
+    // columns. XOR vector bits into the row so the b16 writes and b64 reads
+    // distribute lanes across the LDS banks.
+    CK_TILE_DEVICE static int LdsOffset(int row, int col)
     {
-        const int vector = (col / 4) ^ (row_in_slab & (kLdsVectorsPerRow - 1));
-        return row_in_slab * kLdsRowBytes + vector * kLdsVectorBytes +
-               (col & 3) * int(sizeof(ODataType));
+        const int vector = col / 4;
+        const int permuted_row = (row & 15) ^ ((vector & 6) << 1);
+        return (row / 16) * (16 * kLdsRowBytes) + vector * (16 * kLdsVectorBytes) +
+               permuted_row * kLdsVectorBytes + (col & 3) * sizeof(ODataType);
     }
 
-    // ------------------------------------------------------------------
-    // Store one 128-row half of the pre-converted wave tile into the LDS slab.
-    //
-    // The MMAC C layout is MEASURED, not assumed: accumulator slot c of lane
-    // group g holds column 4*c + g (NOT 4*g + c -- the fp8-era convention was
-    // never valid on gfx936). A lane's four values are therefore four columns
-    // apart, so the four converted values are staged individually.
-    // ------------------------------------------------------------------
-    template <int HALF>
-    CK_TILE_DEVICE static void StoreHalfToLds(ODataType* slab,
-                                              ck_tile::index_t lane,
-                                              const ODataType (*converted)[4])
+    template <bool UseBuffer>
+    CK_TILE_DEVICE static void DrainChunk(const char* slab, ODataType* d_ptr,
+                                          int ldd, int rows, int cols, int row_base,
+                                          int col_base, int lane)
     {
-        const int lane_and_15 = static_cast<int>(lane) & 15;
-        const int lane_lsr_4  = static_cast<int>(lane) >> 4;
-        char* const base      = reinterpret_cast<char*>(slab);
-
-        ck_tile::static_for<0, kSubMPerHalf, 1>{}([&](auto mm_local) {
-            constexpr int mm_global = HALF * kSubMPerHalf + mm_local.value;
-            const int row_in_slab = mm_local.value * 16 + lane_and_15;
-            ck_tile::static_for<0, kSubN, 1>{}([&](auto nn) {
-                constexpr int flat = mm_global * kSubN + nn.value;
-                ck_tile::static_for<0, 4, 1>{}([&](auto c_index) {
-                    const int c = c_index.value;
-                    const int col = nn.value * 16 + 4 * c + lane_lsr_4;
-                    *reinterpret_cast<ODataType*>(base + LdsOffset(row_in_slab, col)) =
-                        converted[flat][c];
-                });
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        const int lane_row = lane / kColsPerRow;
+        const int lane_col = (lane % kColsPerRow) * kEpiElemsPerLane;
+        EpiVec8 values[kPasses];
+        ck_tile::static_for<0, kPasses, 1>{}([&](auto pass) {
+            ck_tile::static_for<0, 2, 1>{}([&](auto q) {
+                const auto* ptr = slab + LdsOffset(pass.value * kRowsPerPass + lane_row,
+                                                   lane_col + q.value * 4);
+                uint64_t pair;
+                ck_tile::smem_load<8>{}(pair, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr)), 0);
+                values[pass.value].q[q.value] = static_cast<int64_t>(pair);
             });
         });
-    }
-
-    // ------------------------------------------------------------------
-    // Read the wave's slab back and write it to global with coalesced 16 B
-    // stores: a wave-64 now covers 4 rows x 128 B, so one store per lane is a
-    // whole cache line instead of 16 scattered line transactions.
-    // ------------------------------------------------------------------
-    template <int HALF>
-    CK_TILE_DEVICE static void LoadLdsAndStoreGlobal(const ODataType* slab,
-                                                     ODataType* d_ptr,
-                                                     ck_tile::index_t ldd,
-                                                     ck_tile::index_t row_base_global,
-                                                     ck_tile::index_t col_base_global,
-                                                     [[maybe_unused]] ck_tile::index_t M,
-                                                     [[maybe_unused]] ck_tile::index_t N,
-                                                     ck_tile::index_t lane)
-    {
-        const int row_in_pass = static_cast<int>(lane) >> kLog2ColsPerRow;
-        const int chunk = static_cast<int>(lane) & (kColsPerRow - 1);
-        const int col_in_wave = chunk * kEpiElemsPerLane;
-        const ck_tile::index_t col_global = col_base_global + col_in_wave;
-
-        // Read two adjacent 8-byte chunks per pass. The LDS swizzle maps them
-        // directly to the final output order.
-        EpiVec8 buf[kPasses];
-#pragma unroll
-        for(int pass = 0; pass < kPasses; ++pass)
-        {
-            const int row_in_slab = pass * kRowsPerPass + row_in_pass;
-#pragma unroll
-            for(int q = 0; q < 2; ++q)
-            {
-                const int col = col_in_wave + q * 4;
-                const int off = LdsOffset(row_in_slab, col);
-                const auto* addr = reinterpret_cast<const char*>(slab) + off;
-                const auto lds_addr = static_cast<ck_tile::index_t>(
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(addr)));
-                uint64_t loaded_pair;
-                ck_tile::smem_load<8>{}(loaded_pair, lds_addr, 0);
-                buf[pass].q[q] = static_cast<int64_t>(loaded_pair);
-            }
-        }
         __builtin_amdgcn_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
         __builtin_amdgcn_sched_barrier(0);
 
-        // Phase B: coalesced global stores.
-        bool all_rows_in_bounds = true;
-        if constexpr(kBoundsCheck)
+        const uint64_t span = (uint64_t(kChunkRows - 1) * ldd + kWaveN) * sizeof(ODataType);
+        if(UseBuffer && rows - row_base >= kChunkRows && cols - col_base >= kWaveN && span <= UINT32_MAX)
         {
-            const ck_tile::index_t last_row = row_base_global + HALF * kRowsPerHalf +
-                                              kRowsPerHalf - kRowsPerPass + row_in_pass;
-            all_rows_in_bounds = (last_row < M);
-        }
-
-        // IsSupportedArgument requires N to be a multiple of the 256-column
-        // block tile. Each consumer owns 32 columns and stores aligned 8-BF16
-        // vectors, so the column-tail/scalar-store path is unreachable.
-        if(all_rows_in_bounds)
-        {
+            auto* base = d_ptr + ck_tile::long_index_t(row_base) * ldd + col_base;
+            const auto resource = ck_tile::make_wave_buffer_resource(base, static_cast<uint32_t>(span));
+            const uint32_t offset = (lane_row * uint32_t(ldd) + lane_col) * sizeof(ODataType);
+            const uint32_t step = kRowsPerPass * uint32_t(ldd) * sizeof(ODataType);
 #pragma unroll
             for(int pass = 0; pass < kPasses; ++pass)
             {
-                const ck_tile::index_t row_global = row_base_global + HALF * kRowsPerHalf +
-                                                   pass * kRowsPerPass + row_in_pass;
-                *reinterpret_cast<EpiVec8*>(d_ptr + row_global * ldd + col_global) = buf[pass];
+                const auto data = ck_tile::bit_cast<ck_tile::int32x4_t>(values[pass]);
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, %3 offen"
+                             :: "v"(data), "v"(offset), "s"(resource), "s"(pass * step)
+                             : "memory");
             }
         }
         else
         {
-#pragma unroll
-            for(int pass = 0; pass < kPasses; ++pass)
-            {
-                const ck_tile::index_t row_global = row_base_global + HALF * kRowsPerHalf +
-                                                   pass * kRowsPerPass + row_in_pass;
-                if constexpr(kBoundsCheck)
-                {
-                    if(row_global < M)
-                    {
-                        *reinterpret_cast<EpiVec8*>(d_ptr + row_global * ldd + col_global) =
-                            buf[pass];
-                    }
-                }
-                else
-                {
-                    *reinterpret_cast<EpiVec8*>(d_ptr + row_global * ldd + col_global) =
-                        buf[pass];
-                }
-            }
+            // The WASP NT contract requires full N tiles. M may end within a chunk.
+            ck_tile::static_for<0, kPasses, 1>{}([&](auto pass) {
+                const int row = row_base + pass.value * kRowsPerPass + lane_row;
+                if(!kBoundsCheck || row < rows)
+                    *reinterpret_cast<EpiVec8*>(d_ptr + ck_tile::long_index_t(row) * ldd +
+                                                col_base + lane_col) = values[pass.value];
+            });
         }
     }
 
-    // ------------------------------------------------------------------
+    template <bool UseBuffer>
+    struct ChunkStore
+    {
+        ODataType* dst;
+        int ldd, rows, cols, row_base, col_base;
+        void* smem;
+#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
+        mutable uint64_t chunk_start = 0;
+#endif
+
+        template <ck_tile::index_t M>
+        CK_TILE_DEVICE void operator()(ck_tile::number<M>, int consumer, const AccTile& acc) const
+        {
+            const int lane = ck_tile::get_lane_id();
+            char* slab = static_cast<char*>(smem) + consumer * kSlabBytesPerWave;
+            constexpr int stripe = M % kStripesPerChunk;
+            constexpr int chunk = M / kStripesPerChunk;
+#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
+            if constexpr(stripe == 0)
+                asm volatile("s_memtime %0" : "=s"(chunk_start) :: "memory");
+#endif
+            const int row = stripe * 16 + (lane & 15);
+            ck_tile::static_for<0, kSubN, 1>{}([&](auto n) {
+                ck_tile::static_for<0, 4, 1>{}([&](auto c) {
+                    const int col = n.value * 16 + 4 * c.value + (lane >> 4);
+                    const auto value = acc.v[M * kSubN + n.value][c.value];
+                    auto* out = reinterpret_cast<ODataType*>(slab + LdsOffset(row, col));
+                    if constexpr(std::is_same_v<ODataType, ck_tile::bf16_t>)
+                        *out = ck_tile::bit_cast<ODataType>(FloatToBf16RneNonNan(value));
+                    else
+                        *out = ck_tile::type_convert<ODataType>(value);
+                });
+            });
+            if constexpr(stripe + 1 == kStripesPerChunk)
+            {
+#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
+                uint64_t issued, end;
+                asm volatile("s_memtime %0" : "=s"(issued) :: "memory");
+#endif
+                DrainChunk<UseBuffer>(slab, dst, ldd, rows, cols, row_base + chunk * kChunkRows,
+                           col_base + consumer * kWaveN, lane);
+#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
+                asm volatile("s_memtime %0" : "=s"(end) :: "memory");
+                const auto cta = ck_tile::get_block_id();
+                const int idx = (cta * 16 + ck_tile::get_warp_id()) * 9;
+                if(cta < 1024 && lane == 0)
+                {
+                    g_wasp_epi_cycles[idx + 2 * chunk] = issued - chunk_start;
+                    g_wasp_epi_cycles[idx + 2 * chunk + 1] = end - issued;
+                }
+                if constexpr(M + 1 == AccTile::kMIters)
+                {
+                    uint64_t drained;
+                    asm volatile("s_waitcnt vmcnt(0)\n\ts_memtime %0" : "=s"(drained) :: "memory");
+                    if(cta < 1024 && lane == 0)
+                        g_wasp_epi_cycles[idx + 8] = drained - end;
+                }
+#endif
+            }
+        }
+    };
+
+    // The paired tail consumes slot 1 and stages output in slot 0. A missing
+    // common K (heterogeneous groups) or an odd stage count uses post-K stores.
+    // Keep the K512 post-K schedule. Full chunks use the buffer store in both schedules.
+    template <typename Launch>
+    CK_TILE_HOST static auto LaunchWithStoreSchedule(int k, const Launch& launch)
+    {
+        if(!Pipeline::HasPairedStages(k))
+            return launch(ck_tile::null_type{}, std::false_type{});
+        if(k == 512)
+            return launch(ck_tile::null_type{}, std::true_type{});
+        return launch(ChunkStore<true>{}, std::true_type{});
+    }
+
+
     // Entry point. Called by GroupedGemmKernel on EVERY wave of the workgroup
     // (grouped_gemm_kernel.hpp:943-947, no role guard there), so the filter is
     // ours. Contains no workgroup barrier on purpose.
@@ -463,92 +424,7 @@ struct GroupedGemmWaspStoreEpilogue
             return;   // producer waves own no output
         }
         const ck_tile::index_t consumer_id = wid - Pipeline::kNumProducerWaves;
-        const ck_tile::index_t lane        = ck_tile::get_lane_id();
-
-        auto* const slab = reinterpret_cast<ODataType*>(static_cast<char*>(p_smem) +
-                                                        consumer_id * kSlabBytesPerWave);
-
-        const ck_tile::index_t row_base_global = row_base;
-        const ck_tile::index_t col_base_global = col_base + consumer_id * kWaveN;
-
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        uint64_t epi_times[10]{};
-        asm volatile("s_memtime %0" : "=s"(epi_times[0]));
-#endif
-        // Convert the complete accumulator before LDS staging, as in the HIPC
-        // epilogue. This deliberately keeps the converted tile live across both
-        // halves instead of repeating conversion while issuing LDS stores.
-        ODataType converted[AccTile::kMIters * AccTile::kNIters][4];
-        ck_tile::static_for<0, AccTile::kMIters * AccTile::kNIters, 1>{}([&](auto flat) {
-            ck_tile::static_for<0, 4, 1>{}([&](auto c) {
-                if constexpr(std::is_same_v<ODataType, ck_tile::bf16_t>)
-                {
-                    converted[flat.value][c.value] =
-                        ck_tile::bit_cast<ODataType>(
-                            FloatToBf16RneNonNan(acc_tile.v[flat.value][c.value]));
-                }
-                else
-                {
-                    converted[flat.value][c.value] =
-                        ck_tile::type_convert<ODataType>(acc_tile.v[flat.value][c.value]);
-                }
-            });
-        });
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[1]));
-#endif
-
-        StoreHalfToLds<0>(slab, lane, converted);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[2]));
-#endif
-        __builtin_amdgcn_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[3]));
-#endif
-        LoadLdsAndStoreGlobal<0>(
-            slab, d_ptr, ldd, row_base_global, col_base_global, M, N, lane);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[4]));
-#endif
-
-        __builtin_amdgcn_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[5]));
-#endif
-        StoreHalfToLds<1>(slab, lane, converted);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[6]));
-#endif
-        __builtin_amdgcn_sched_barrier(0);
-        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
-        __builtin_amdgcn_sched_barrier(0);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[7]));
-#endif
-        LoadLdsAndStoreGlobal<1>(
-            slab, d_ptr, ldd, row_base_global, col_base_global, M, N, lane);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_EPI_CYCLE_COUNT)
-        asm volatile("s_memtime %0" : "=s"(epi_times[8]));
-        asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
-        asm volatile("s_memtime %0" : "=s"(epi_times[9]));
-        if(lane == 0)
-        {
-            const ck_tile::index_t cta = ck_tile::get_block_id();
-            if(cta < 1024)
-            {
-                const ck_tile::index_t index = (cta * 16 + wid) * 9;
-                for(int stage = 0; stage < 9; ++stage)
-                {
-                    g_wasp_epi_cycles[index + stage] =
-                        epi_times[stage + 1] - epi_times[stage];
-                }
-            }
-        }
-#endif
+        const ChunkStore<true> store{d_ptr, ldd, M, N, row_base, col_base, p_smem};
+        ck_tile::static_for<0, AccTile::kMIters, 1>{}([&](auto m) { store(m, consumer_id, acc_tile); });
     }
 };

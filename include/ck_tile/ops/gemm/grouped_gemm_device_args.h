@@ -68,7 +68,9 @@ typedef enum ck_tile_hcu_grouped_gemm_instance_id_v1
     // device-args ABI.
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1 = 5000,
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001,
-    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1 = 6000
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1 = 6000,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1 = 7000,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001
 } ck_tile_hcu_grouped_gemm_instance_id_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
@@ -78,7 +80,9 @@ typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX938_MLS_V1 = 2,
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V4_V1 = 3,
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1 = 4,
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1 = 5
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1 = 5,
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_WASP_V1 = 6,
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_PREFILL_UNIFORM_V1 = 7
 } ck_tile_hcu_grouped_gemm_candidate_family_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_architecture_mask_v1
@@ -105,7 +109,8 @@ typedef enum ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1
 {
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0,
     // Requires PROBLEM_SMALL_M_INPUTS_COMPATIBLE and its descriptor guarantees.
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1 = 1u << 1
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1 = 1u << 1,
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1 = 1u << 2
 } ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_dimension_kind_v1
@@ -132,7 +137,11 @@ typedef enum ck_tile_hcu_grouped_gemm_problem_flags_v1
     // 1<=G<=65535, 1<=M<=256, N>0, K>0, K%8==0, no ragged/empty groups,
     // and packed A/B spans <2 GiB. Sizes/strides use signed 32-bit descriptors.
     // Without this promise the previous selector routes remain in effect.
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1 = 1u << 2
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1 = 1u << 2,
+    // Each descriptor matches the common M/N/K, with packed BF16 NT A[M,K],
+    // B[N,K], C[M,N], 16-byte aligned pointers, k_batch=1 and C=AB.
+    // The prefill WASP and uniform kernels both accept this packed-input contract.
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1 = 1u << 3
 } ck_tile_hcu_grouped_gemm_problem_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1
@@ -145,7 +154,9 @@ typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_BF16_PADDING_V1  = 5,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_N_ALIGNED_V1     = 6,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_FALLBACK_V1      = 7,
-    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1 = 6000
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1 = 6000,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_WASP_V1 = 7000,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_UNIFORM256_V1 = 7001
 } ck_tile_hcu_grouped_gemm_selection_reason_v1;
 
 // These opt-outs expose CK's rollback policy without letting a consumer name

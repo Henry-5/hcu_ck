@@ -8,12 +8,15 @@ There are no dedicated producer waves in these three pipelines.
 | Main pipeline | Selected shapes | Data movement and computation |
 |---|---|---|
 | Private | M other than exactly 128 or 256 | Each wave owns an XOR-swizzled LDS slab. `Register` and `DirectToLds` are two input-loading policies of the same K loop and output layout. |
-| Cooperative | M=128; M=256 with K<=4096 | All waves load and compute. A/B panels are shared across the CTA, using direct global-to-LDS loads and two LDS slots. |
-| Stripe | M=256 with K>4096 | Eight waves own disjoint 32-row M stripes in a 256x256 CTA, with a 64-element K stage and shared input staging. |
+| Cooperative | M in {128, 256} and K <= 4096 | All waves load and compute. A/B panels are shared across the CTA, using direct global-to-LDS loads and two LDS slots. |
+| Stripe | M in {128, 256} and K > 4096 | Each wave owns 32 M rows, loads A into registers and cooperatively loads B into two 32 KiB LDS slots. |
 
 The private path chooses 16/32/64-row wave tiles. For M=17..32, the fixed
 selector uses `DirectToLds` when `G*N <= 12288`, or when `G <= 8`, `N >= 4096`
-and `K >= 4096`; the remaining private configurations use `Register`.
+and `K >= 4096`. For the existing M=64 private configurations with a
+32x32x128 wave tile, four DMA waves are selected when K is divisible by
+128, has 16 to 32 stages, and the grid has at least 320 CTAs. The grid
+contains `2 * G * ceil(N / 128)` CTAs.
 Register loading uses coalesced 16-byte reads into VGPRs followed by LDS
 stores. DirectToLds loads into the same LDS layout without a VGPR payload.
 Both policies share the fragment reads, MMAC loop and vector output.
@@ -27,6 +30,22 @@ control physical addresses; the policy uses packed K only as a performance
 estimate. The tuning model assumes the measured 80-CU gfx936 target.
 A physical cache pitch is encoded only when its byte pitch is a power of two
 in [64, 16383]; larger or irregular pitches keep raw addressing.
+
+The M=128 stripe uses four waves and a 128x128x128 CTA. The M=256 stripe
+uses eight waves. Define `rounds(w) = ceil(G * ceil(N / w) / 80)` for an
+N tile of width w. A 128-wide CTA does half the output work of a 256-wide
+CTA. The launch uses 256x128x128 when `rounds(128) < 2 * rounds(256)`,
+and 256x256x64 otherwise. This heuristic captures partially occupied final
+rounds on the 80-CU tuning target.
+
+For the 256-column stripe, power-of-two packed BF16 row pitches keep the
+standard load schedule and descriptor. An irregular pitch divisible by 4096
+bytes selects a factored B cache pitch with the original prefetch order. The kernel
+uses the actual B stride from the descriptor to encode the pitch and compute
+addresses. For example, a 12288-byte row encodes a 4096-byte cache pitch
+and advances by 12288 bytes in memory. Other irregular pitches select an early
+B DMA, with next-stage A register loads issued after the third current-stage
+B LDS read chunk begins.
 
 The drained input LDS storage is reused to arrange BF16 output into
 consecutive eight-element vectors. Complete aligned vectors use 16-byte
@@ -103,8 +122,8 @@ hipError_t status = ck_tile::launch_grouped_gemm_small_m(
 ```
 
 `select_grouped_gemm_small_m_config(G,M,N,K)` reports the wave tile, wave count,
-LDS stages, `direct_to_lds` and `striped` flags. It is a shape policy query,
-not a substitute for the public selector's eligibility checks.
+LDS stages, `direct_to_lds` and `striped` flags, and `stripe_policy` for the
+256-column stripe schedule. The public selector checks eligibility before launch.
 
 ## Build and correctness checks
 
@@ -157,7 +176,7 @@ contract metadata.
 
 ## Performance evidence and limits
 
-The fixed three-pipeline implementation was measured on physical GPU6, gfx936,
+The November 5 three-pipeline implementation was measured on physical GPU6, gfx936,
 with 881 BF16 NT decode shapes. The main baseline is the larger throughput of
 the tuned native BLASLt GroupedGemm and tuned ordinary Matmul implementations:
 `CK / max(tuned GroupedGemm, tuned Matmul)`. The final merged table reports
@@ -187,7 +206,8 @@ Reproduction artifacts and timing provenance remain outside the source tree:
   GroupedGemm measurements have different timestamps; the merged table records
   their sources instead of treating them as a same-session measurement.
 
-Older SmallM and M64 experiments are historical evidence for individual changes;
-the fixed three-pipeline table is the current comparison. The C API integration
-uses the same fixed implementation but adds a public contract gate and dispatch;
-correctness tests of that integration do not constitute a new full performance run.
+The November 26 update compares the public SmallM entry point with the
+previous dispatch and both tuned Lt backends on GPU6. Its workbook identifies
+each row whose throughput was remeasured and each row carried forward from the
+881-shape run. The off-table probes compare the two CK versions on the same
+inputs. [November 26 report](/home/ggemm/decode_policy_gpu6_20261126/REPORT.md)

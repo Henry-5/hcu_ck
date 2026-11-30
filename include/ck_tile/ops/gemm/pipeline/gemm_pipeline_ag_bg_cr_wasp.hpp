@@ -23,6 +23,9 @@
 //     LDS             64 KB, hand managed: 2 x 32 KB A ring, rounded out by the
 //                     epilogue reusing the same buffer once the K loop drains.
 //
+// For a 128x128 tail quadrant, two producers fill 128 rows and four consumers
+// each own 128x32. The two A slots together occupy 32 KiB.
+//
 // -----------------------------------------------------------------------------
 // STAGE 1 (this revision): structure only.
 //
@@ -72,13 +75,13 @@
 // THE 1/4-PHASE STAGGER (the standalone kernel's C / C' personas).
 //
 // Each k-stage has four quarters. Consumer waves 0..3 execute
-// Q0(wait B, read A.h0, drain LDS), Q1(MMAC A.h0), BAR,
-// Q2(read half A.h1, prefetch B(k+1), read half A.h1, drain LDS),
+// Q0(wait B, read A.h0, drain LDS, issue 0/1/2 B loads for k+1), Q1(MMAC A.h0), BAR,
+// Q2(read half A.h1, issue remaining B loads for k+1, read half A.h1, drain LDS),
 // Q3(MMAC A.h1), BAR. Consumer waves 4..7 rotate Q3 from the previous stage
 // ahead of Q0, then execute Q0, BAR, Q1, Q2, BAR. The first stage has no
-// carried Q3; the last carried Q3 is drained after the loop. The producer issues
-// A(k+1) before the first barrier and waits for its DMA between the two barriers,
-// publishing the completed stage at the second barrier.
+// carried Q3. Each consumer drains its LDS reads before stage end. On the
+// paired path only the first and last stages keep the hardware mid barrier.
+// The producer waits for A(k+1) DMA before the end barrier publishes it.
 //
 // Older chunk-level cadence measurements below predate this Q0-Q3 ordering.
 //
@@ -121,13 +124,12 @@
 namespace ck_tile {
 
 // ---------------------------------------------------------------------------
-// Accumulator tile (16
-// m-iterations x 2 n-iterations x 4 fp32 = 128 VGPR per lane.
-// ---------------------------------------------------------------------------
-struct WaspAccTile
+// Each consumer owns all M rows and a 32-column stripe.
+template <index_t Rows>
+struct WaspAccTileForRows
 {
-    static constexpr index_t kMIters = 16;   // 256 M / 16
-    static constexpr index_t kNIters = 2;    // 32 N  / 16
+    static constexpr index_t kMIters = Rows / 16;
+    static constexpr index_t kNIters = 2;
 
     // One 4-dword quad per (m,n) slot, as a VECTOR: the backend keeps the quad
     // as one value (the reference kernel's union_vec4_fp32 acc_o[]), instead of
@@ -136,6 +138,8 @@ struct WaspAccTile
     using acc_vec_t = float __attribute__((ext_vector_type(4)));
     acc_vec_t v[kMIters * kNIters];
 };
+
+using WaspAccTile = WaspAccTileForRows<256>;
 
 namespace wasp_detail {
 
@@ -222,11 +226,28 @@ CK_TILE_DEVICE dword4_t global_load_b128(const void* p)
 // ---------------------------------------------------------------------------
 using buffer_rsrc_t = int32_t __attribute__((ext_vector_type(4)));
 
-// V4 buffer resource descriptor. STRIDE (word1 bits [29:16]) is programmed for
-// the CACHE_SWIZZLE rotation period only -- `offen` does NOT scale the index by
-// it. CACHE_SWIZZLE (bit 30) exists on gfx936/938 and needs stride/64 to be a
-// power of two, which K=4096 (pitch 8192 = 64 x 128) and K=2048 (4096 = 64 x
-// 64) both satisfy; it is left off otherwise.
+// For idxen offen, index * STRIDE must reproduce the physical row offset.
+// STRIDE has 14 bits. Keep native powers of two; for mixed pitches use the
+// tested power-of-two factor up to 2048 B. A 16 KiB BF16 row uses 2 * 8192.
+struct ConsumerRowAddress
+{
+    uint32_t stride;
+    uint32_t index_scale;
+};
+
+CK_TILE_HOST_DEVICE constexpr ConsumerRowAddress consumer_row_address(uint32_t pitch)
+{
+    const bool power_of_two = (pitch & (pitch - 1u)) == 0;
+    if(power_of_two && pitch < 16384u)
+        return {pitch, 1};
+    const uint32_t factor = pitch & (0u - pitch);
+    const uint32_t limit  = power_of_two ? 8192u : 2048u;
+    const uint32_t stride = factor < limit ? factor : limit;
+    return {stride, pitch >> __builtin_ctz(stride)};
+}
+
+// V4 SRD: word 1 bits [29:16] hold STRIDE and bit 30 enables CACHE_SWIZZLE.
+// The producer uses offen with a full byte offset, independent of STRIDE.
 CK_TILE_DEVICE buffer_rsrc_t wasp_make_buffer_rsrc(const void* ptr,
                                                    uint32_t stride_bytes,
                                                    uint32_t size_bytes,
@@ -239,9 +260,9 @@ CK_TILE_DEVICE buffer_rsrc_t wasp_make_buffer_rsrc(const void* ptr,
     r[2]                = static_cast<int32_t>(size_bytes);
     r[3]                = 0x00020000;
 
-    uint32_t val = (stride_bytes & 0x3fffu) << 16;
+    uint32_t val = stride_bytes < 16384u ? stride_bytes << 16 : 0u;
 #if defined(__gfx936__) || defined(__gfx938__)
-    if(allow_swizzle && (stride_bytes % 64u) == 0u)
+    if(allow_swizzle && stride_bytes >= 64u && stride_bytes < 16384u && (stride_bytes % 64u) == 0u)
     {
         const uint32_t s64 = stride_bytes / 64u;
         if((s64 & (s64 - 1u)) == 0u)
@@ -513,10 +534,16 @@ CK_TILE_DEVICE void take_a_stage_snapshot(int slot, const char* lds)
 
 } // namespace wasp_detail
 
-template <typename Problem, typename Policy = GemmPipelineAgBgCrCompV4DefaultPolicy>
+template <typename Problem, typename Policy = GemmPipelineAgBgCrCompV4DefaultPolicy,
+          index_t EarlyBLoads = 0>
 struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 {
     using Base = GemmPipelineAgBgCrCompV3<Problem, Policy>;
+
+    // Number of next-stage B loads issued in Q0. The other loads issue in Q2.
+    static_assert(EarlyBLoads >= 0 && EarlyBLoads <= 2);
+    template <index_t Count>
+    using WithEarlyBLoads = GemmPipelineAgBgCrWasp<Problem, Policy, Count>;
 
     using BlockGemmShape = remove_cvref_t<typename Problem::BlockGemmShape>;
     using ADataType      = remove_cvref_t<typename Problem::ADataType>;
@@ -526,8 +553,8 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // Wave split. The consumer count must equal the configured warp grid,
     // because those are the waves that own output.
     // ------------------------------------------------------------------
-    static constexpr index_t kNumProducerWaves = 4;
-    static constexpr index_t kNumConsumerWaves = 8;
+    static constexpr index_t kNumProducerWaves = BlockGemmShape::kM / 64;
+    static constexpr index_t kNumConsumerWaves = BlockGemmShape::kN / 32;
     // The 1/4-phase stagger: consumer waves 0..3 walk the four quarters in the C
     // order, waves 4..7 in the C' order (the same four quarters rotated by one
     // quarter), so the two halves lead an interval with different pipes -- the
@@ -541,32 +568,38 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 
     static constexpr index_t kNumWavesTotal    = kNumProducerWaves + kNumConsumerWaves;
 
-    // SHADOWS the base's `Problem::kBlockSize` (== NumWarps * warp size == 512
-    // for this geometry). UniversalGemmKernel reads the pipeline member, so the
-    // launched workgroup is 768 threads while the tile grid stays 1 x 8.
+    // The problem's warp grid counts only consumers. The launched block also
+    // includes the producers: 768 threads for a full tile, 384 for a quadrant.
     static constexpr index_t BlockSize = kNumWavesTotal * get_warp_size();
 
     static_assert(BlockGemmShape::NumWarps == kNumConsumerWaves,
                   "WASP: the tile warp grid must be exactly the consumer waves");
-    static_assert(BlockSize == 768, "WASP workgroup is 12 waves of 64");
+    static_assert((BlockGemmShape::kM == 256 && BlockGemmShape::kN == 256) ||
+                  (BlockGemmShape::kM == 128 && BlockGemmShape::kN == 128),
+                  "WASP supports 256x256 tiles and their 128x128 quadrants");
 
     // ------------------------------------------------------------------
     // LDS budget, hand managed (does not follow the ComputeV3 policy).
-    //   A stage: 4 producer slabs x 64 rows x 64 K x 2 B = 32 KB
-    //   2 stages                                        = 64 KB
+    // Each producer stages 64 rows x 64 K x 2 bytes in each of two slots.
     // ------------------------------------------------------------------
     static constexpr index_t kStageK        = 64;
     static constexpr index_t kPassK         = 32;
     static constexpr index_t kNumStages     = 2;
     static constexpr index_t kProdSlabRows  = 64;
+
+    CK_TILE_HOST_DEVICE static constexpr bool HasPairedStages(index_t k)
+    {
+        return k > 0 && k % (kNumStages * kStageK) == 0;
+    }
+
     // Columns owned by one consumer wave. Every consumer reads/writes its OWN
     // stripe, so this offset has to be applied on both the B operand and the
     // store side -- forgetting it makes every consumer but the first compute the
     // wrong columns.
     static constexpr index_t kWaveN = BlockGemmShape::kN / kNumConsumerWaves;   // 256/8 = 32
     static constexpr index_t kProdSlabBytes = kProdSlabRows * kStageK * sizeof(uint16_t); // 8192
-    static constexpr index_t kAStageBytes   = kNumProducerWaves * kProdSlabBytes;         // 32768
-    static constexpr index_t kWaspLdsBytes  = kNumStages * kAStageBytes;                  // 65536
+    static constexpr index_t kAStageBytes   = kNumProducerWaves * kProdSlabBytes;
+    static constexpr index_t kWaspLdsBytes  = kNumStages * kAStageBytes;
 
     static_assert(kProdSlabBytes * kNumProducerWaves == kAStageBytes, "A stage budget");
     static_assert(BlockGemmShape::kK == kStageK, "block K must equal the A-stage depth");
@@ -577,7 +610,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
 
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize() { return kWaspLdsBytes; }
 
-    using AccTile = WaspAccTile;
+    using AccTile = WaspAccTileForRows<BlockGemmShape::kM>;
 
     // Marker for GroupedGemmKernel's compile-time dispatch (is_grouped_gemm_wasp
     // _pipeline): routes this pipeline through RunGemmWasp, the raw-pointer path
@@ -687,15 +720,14 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // the shared-memory pointer here would force a VGPR-to-SGPR readfirstlane.
     // The only per-stage values are `soffset` (the stage's K column, uniform)
     // and `m0` (the ring slot plus producer slab, uniform).
-    CK_TILE_DEVICE void producer_fill(const AProdSrc& src, index_t k_stage, index_t wid) const
+    CK_TILE_DEVICE void producer_fill(const AProdSrc& src, index_t k_stage,
+                                      index_t slot, index_t wid) const
     {
         using namespace wasp_detail;
 
-        const index_t slot = (k_stage % kNumStages) * kAStageBytes;
-
         const uint32_t soffset = static_cast<uint32_t>(k_stage * kStageK) * sizeof(uint16_t);
         const uint32_t m0 =
-            static_cast<uint32_t>(slot + wid * kProdSlabBytes);
+            static_cast<uint32_t>(slot * kAStageBytes + wid * kProdSlabBytes);
 
         wasp_buffer_load_x8_to_lds(src.rsrc,
                                    m0,
@@ -726,7 +758,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // k = 8*(g + 4*kh) + 0..8, i.e. plain-layout offset (g + 4*kh)*16.
     // ------------------------------------------------------------------
     // One B buffer: [k_half][n_tile].
-    using BBuf = wasp_detail::stage16_t[2][WaspAccTile::kNIters];
+    using BBuf = wasp_detail::stage16_t[2][AccTile::kNIters];
 
     // Prefetch a whole stage's B (2 K-halves x 2 n) into one buffer through the
     // CACHE_SWIZZLE descriptor. In-row K byte of unit (kh,n) is 16*col_group +
@@ -753,27 +785,38 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         uint64_t p1;
     };
 
-    // The B prefetch: four buffer_load_dwordx4 in ONE asm block, the reference
-    // kernel's form -- two IDXEN pairs, the K-half riding the instruction's
-    // immediate (+0 / +64 B), the stage's K column riding the uniform SGPR
-    // soffset. The pairs are the per-item values built in operator().
-    CK_TILE_DEVICE void load_B_stage(wasp_detail::buffer_rsrc_t b_rsrc,
+    // In issue order the four registers are n0.h0, n0.h1, n1.h0, n1.h1.
+    // [Begin, End) is a compile-time slice. Stage zero always primes all four.
+    template <index_t Begin = 0, index_t End = 4>
+    CK_TILE_DEVICE void load_B_stage(wasp_detail::buffer_rsrc_t rsrc,
                                      const BPairs& bp,
                                      index_t k_stage,
-                                     BBuf& buf,
+                                     BBuf& b,
                                      wasp_detail::WaspVmemDiag& vmem_diag) const
     {
-        using namespace wasp_detail;
-        const uint32_t s_col_base = static_cast<uint32_t>(k_stage * kStageK) * sizeof(uint16_t);
-        // Destination order is the reference kernel's: (n0,kh0) (n0,kh1)
-        // (n1,kh0) (n1,kh1) -- buf[kh][n], the immediate 0/64 choosing the half.
-        wasp_buffer_load_b128_x4_idxen_soff2(b_rsrc, bp.p0, bp.p1, s_col_base,
-                                             buf[0][0].d4,   // n0, kh0 (offset:0)
-                                             buf[1][0].d4,   // n0, kh1 (offset:64)
-                                             buf[0][1].d4,   // n1, kh0 (offset:0)
-                                             buf[1][1].d4);  // n1, kh1 (offset:64)
+        const uint32_t soff = static_cast<uint32_t>(k_stage) * kStageK * sizeof(uint16_t);
+        if constexpr(Begin == 0 && End == 4)
+            wasp_detail::wasp_buffer_load_b128_x4_idxen_soff2(
+                rsrc, bp.p0, bp.p1, soff, b[0][0].d4, b[1][0].d4, b[0][1].d4, b[1][1].d4);
+        else if constexpr(Begin == 0 && End == 1)
+            b[0][0].d4 = wasp_detail::wasp_buffer_load_b128_idxen(rsrc, bp.p0, soff);
+        else if constexpr(Begin == 1 && End == 4)
+            asm volatile("buffer_load_dwordx4 %0, %3, %5, %6 idxen offen offset:64\n\t"
+                         "buffer_load_dwordx4 %1, %4, %5, %6 idxen offen\n\t"
+                         "buffer_load_dwordx4 %2, %4, %5, %6 idxen offen offset:64"
+                         : "=&v"(b[1][0].d4), "=&v"(b[0][1].d4), "=&v"(b[1][1].d4)
+                         : "v"(bp.p0), "v"(bp.p1), "s"(rsrc), "s"(soff) : "memory");
+        else
+        {
+            static_assert((Begin == 0 && End == 2) || (Begin == 2 && End == 4));
+            constexpr index_t n = Begin / 2;
+            asm volatile("buffer_load_dwordx4 %0, %2, %3, %4 idxen offen\n\t"
+                         "buffer_load_dwordx4 %1, %2, %3, %4 idxen offen offset:64"
+                         : "=&v"(b[0][n].d4), "=&v"(b[1][n].d4)
+                         : "v"(n == 0 ? bp.p0 : bp.p1), "s"(rsrc), "s"(soff) : "memory");
+        }
 #if defined(CK_TILE_GROUPED_GEMM_WASP_VMEM_WAIT_COUNT)
-        if(k_stage == wasp_detail::kVmemSampleStage)
+        if(End == 4 && k_stage == wasp_detail::kVmemSampleStage)
         {
             vmem_diag.issued_at = wasp_detail::wasp_memtime();
             vmem_diag.issued = true;
@@ -866,38 +909,36 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                      : "memory");
     }
 
-    // Read one eight-register half of a K-half. Splitting at the B prefetch
-    // lets Q2 overlap the load with LDS reads without changing their addresses.
-    template <index_t SLOT, bool H1>
-    CK_TILE_DEVICE void a_read_half_low(
-        const AReadBases& b,
-        wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters]) const
+    // Read half of the M stripes on either side of the B prefetch in Q2.
+    // Each stripe is 16 LDS rows (2048 bytes) after the preceding one.
+    template <index_t SLOT, bool H1, bool Upper>
+    CK_TILE_DEVICE void a_read_half_part(const AReadBases& b,
+                                        wasp_detail::stage16_t (&a_regs)[AccTile::kMIters]) const
     {
-        ds_read_b128_x8_imm<SLOT>(H1 ? b.h1 : b.h0,
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[0]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[1]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[2]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[3]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[4]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[5]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[6]),
-                                  reinterpret_cast<wasp_detail::dword4_t&>(a_regs[7]));
-    }
-
-    template <index_t SLOT, bool H1>
-    CK_TILE_DEVICE void a_read_half_high(
-        const AReadBases& b,
-        wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters]) const
-    {
-        ds_read_b128_x8_imm<SLOT + 16384>(H1 ? b.h1 : b.h0,
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[8]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[9]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[10]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[11]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[12]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[13]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[14]),
-                                          reinterpret_cast<wasp_detail::dword4_t&>(a_regs[15]));
+        constexpr index_t count = AccTile::kMIters / 2;
+        constexpr index_t first = Upper ? count : 0;
+        constexpr index_t offset = SLOT + first * 2048;
+        const uint32_t base = H1 ? b.h1 : b.h0;
+        auto out = [&](auto i) -> wasp_detail::dword4_t& {
+            return reinterpret_cast<wasp_detail::dword4_t&>(a_regs[first + i.value]);
+        };
+        if constexpr(count == 8)
+            ds_read_b128_x8_imm<offset>(base, out(number<0>{}), out(number<1>{}),
+                                        out(number<2>{}), out(number<3>{}), out(number<4>{}),
+                                        out(number<5>{}), out(number<6>{}), out(number<7>{}));
+        else
+        {
+            static_assert(count == 4);
+            asm volatile("ds_read_b128 %0, %4 offset:%c5\n\t"
+                         "ds_read_b128 %1, %4 offset:%c6\n\t"
+                         "ds_read_b128 %2, %4 offset:%c7\n\t"
+                         "ds_read_b128 %3, %4 offset:%c8"
+                         : "=&v"(out(number<0>{})), "=&v"(out(number<1>{})),
+                           "=&v"(out(number<2>{})), "=&v"(out(number<3>{}))
+                         : "v"(base), "n"(offset), "n"(offset + 2048),
+                           "n"(offset + 4096), "n"(offset + 6144)
+                         : "memory");
+        }
     }
 
     // 64 MMACs for one K-half: kk(2) x m(16) x n(2). The standalone kernel's
@@ -918,9 +959,12 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // the single drain. The LDS queue is shared with the other seven consumers,
     // so "wait for my first four reads" does not return any sooner; it just
     // takes two stalls instead of one.
-    CK_TILE_DEVICE void mmac_half(const wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
-                                  const wasp_detail::stage16_t (&b_half)[WaspAccTile::kNIters],
-                                  AccTile& acc) const
+    template <typename FinalStore = null_type>
+    CK_TILE_DEVICE void mmac_half(const wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
+                                  const wasp_detail::stage16_t (&b_half)[AccTile::kNIters],
+                                  AccTile& acc,
+                                  const FinalStore& store = {},
+                                  index_t consumer_id = 0) const
     {
         using namespace wasp_detail;
         // The reference kernel peels the first MMAC out of the chain so that
@@ -934,18 +978,20 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         // Keep every accumulator index compile-time. A dynamically indexed
         // vector array is lowered through private scratch by LLVM at this
         // register pressure, even when the loops are marked unrolled.
-        static_for<1, WaspAccTile::kNIters, 1>{}([&](auto n) {
+        static_for<1, AccTile::kNIters, 1>{}([&](auto n) {
             mmac_one<0, 0, n.value>(a_regs, b_half, acc);
         });
-        static_for<1, WaspAccTile::kMIters, 1>{}([&](auto m) {
-            static_for<0, WaspAccTile::kNIters, 1>{}([&](auto n) {
+        static_for<1, AccTile::kMIters, 1>{}([&](auto m) {
+            static_for<0, AccTile::kNIters, 1>{}([&](auto n) {
                 mmac_one<0, m.value, n.value>(a_regs, b_half, acc);
             });
         });
-        static_for<0, WaspAccTile::kMIters, 1>{}([&](auto m) {
-            static_for<0, WaspAccTile::kNIters, 1>{}([&](auto n) {
+        static_for<0, AccTile::kMIters, 1>{}([&](auto m) {
+            static_for<0, AccTile::kNIters, 1>{}([&](auto n) {
                 mmac_one<1, m.value, n.value>(a_regs, b_half, acc);
             });
+            if constexpr(!std::is_same_v<FinalStore, null_type>)
+                store(m, consumer_id, acc);
         });
         wasp_set_prio<0>();
     }
@@ -954,12 +1000,12 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // fragment indices stay compile-time; the peeling above only changes WHERE
     // the priority changes sit, never the order of the MMACs themselves.
     template <index_t KK, index_t M, index_t N>
-    CK_TILE_DEVICE void mmac_one(const wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
-                                 const wasp_detail::stage16_t (&b_half)[WaspAccTile::kNIters],
+    CK_TILE_DEVICE void mmac_one(const wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
+                                 const wasp_detail::stage16_t (&b_half)[AccTile::kNIters],
                                  AccTile& acc) const
     {
         using namespace wasp_detail;
-        constexpr index_t slot = M * WaspAccTile::kNIters + N;
+        constexpr index_t slot = M * AccTile::kNIters + N;
         acc.v[slot] = mmac_bf16(a_regs[M].frag[KK], b_half[N].frag[KK], acc.v[slot]);
     }
 
@@ -971,20 +1017,27 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                              index_t k_stage,
                              index_t num_loop,
                              const AReadBases& a_rb,
-                             wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                             wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                             wasp_detail::buffer_rsrc_t b_rsrc,
+                             const BPairs& b_pairs,
+                             wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                             wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                              wasp_detail::WaspVmemDiag& vmem_diag,
                              AccTile& acc) const
     {
         using namespace wasp_detail;
         (void)consumer_id;
-        (void)num_loop;
         constexpr index_t SLOT = CUR * kAStageBytes;
         // Q0: B(k) is ready before the A reads; drain those LDS reads before Q1.
         wasp_detail::wasp_wait_vmcnt0(vmem_diag, k_stage);
-        a_read_half_low<SLOT, false>(a_rb, a_regs);
-        a_read_half_high<SLOT, false>(a_rb, a_regs);
+        a_read_half_part<SLOT, false, false>(a_rb, a_regs);
+        a_read_half_part<SLOT, false, true>(a_rb, a_regs);
         asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        if constexpr(EarlyBLoads > 0)
+        {
+            if(k_stage + 1 < num_loop)
+                load_B_stage<0, EarlyBLoads>(
+                    b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
+        }
 
         // Q1: 64 MMACs.
         mmac_half(a_regs, b_regs[CUR][0], acc);
@@ -997,8 +1050,8 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                              const AReadBases& a_rb,
                              wasp_detail::buffer_rsrc_t b_rsrc,
                              const BPairs& b_pairs,
-                             wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                             wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                             wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                             wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                              wasp_detail::WaspVmemDiag& vmem_diag,
                              AccTile& acc) const
     {
@@ -1006,12 +1059,12 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         constexpr index_t SLOT = CUR * kAStageBytes;
         (void)consumer_id;
         // Q2: overlap the next B prefetch with the two halves of A(k, h1).
-        a_read_half_low<SLOT, true>(a_rb, a_regs);
+        a_read_half_part<SLOT, true, false>(a_rb, a_regs);
         if(k_stage + 1 < num_loop)
         {
-            load_B_stage(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
+            load_B_stage<EarlyBLoads, 4>(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
         }
-        a_read_half_high<SLOT, true>(a_rb, a_regs);
+        a_read_half_part<SLOT, true, true>(a_rb, a_regs);
         asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
 
         // Q3: 64 MMACs.
@@ -1027,14 +1080,15 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                               index_t k_stage,
                               index_t num_loop,
                               const AReadBases& a_rb,
-                              wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                              wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                              wasp_detail::buffer_rsrc_t b_rsrc,
+                              const BPairs& b_pairs,
+                              wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                              wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                               wasp_detail::WaspVmemDiag& vmem_diag,
                               AccTile& acc) const
     {
         using namespace wasp_detail;
         (void)consumer_id;
-        (void)num_loop;
         constexpr index_t SLOT = CUR * kAStageBytes;
         if constexpr(!IS_FIRST)
         {
@@ -1043,9 +1097,15 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         }
         // Q0: B(k) is ready before the A reads; drain those reads before Q1.
         wasp_detail::wasp_wait_vmcnt0(vmem_diag, k_stage);
-        a_read_half_low<SLOT, false>(a_rb, a_regs);
-        a_read_half_high<SLOT, false>(a_rb, a_regs);
+        a_read_half_part<SLOT, false, false>(a_rb, a_regs);
+        a_read_half_part<SLOT, false, true>(a_rb, a_regs);
         asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        if constexpr(EarlyBLoads > 0)
+        {
+            if(k_stage + 1 < num_loop)
+                load_B_stage<0, EarlyBLoads>(
+                    b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
+        }
     }
 
     template <index_t CUR>
@@ -1055,8 +1115,8 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                               const AReadBases& a_rb,
                               wasp_detail::buffer_rsrc_t b_rsrc,
                               const BPairs& b_pairs,
-                              wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                              wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                              wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                              wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                               wasp_detail::WaspVmemDiag& vmem_diag,
                               AccTile& acc) const
     {
@@ -1067,13 +1127,67 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         mmac_half(a_regs, b_regs[CUR][0], acc);
 
         // Q2: overlap the next B prefetch with the two halves of A(k, h1).
-        a_read_half_low<SLOT, true>(a_rb, a_regs);
+        a_read_half_part<SLOT, true, false>(a_rb, a_regs);
         if(k_stage + 1 < num_loop)
         {
-            load_B_stage(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
+            load_B_stage<EarlyBLoads, 4>(b_rsrc, b_pairs, k_stage + 1, b_regs[CUR ^ 1], vmem_diag);
         }
-        a_read_half_high<SLOT, true>(a_rb, a_regs);
+        a_read_half_part<SLOT, true, true>(a_rb, a_regs);
         asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+    }
+
+    // Paired stages leave the final A fragment in slot 1. After the last
+    // stage-end barrier both personas own their VGPR operands; slot 0 can
+    // be reused by the epilogue as each M16 result stripe becomes final.
+    template <bool Rotated, typename FinalStore>
+    CK_TILE_DEVICE void consumer_run_even(index_t consumer_id, index_t num_loop,
+        const AReadBases& a_rb, wasp_detail::buffer_rsrc_t b_rsrc, const BPairs& b_pairs,
+        wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+        wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
+        wasp_detail::WaspVmemDiag& diag, AccTile& acc, const FinalStore& store) const
+    {
+        auto stage = [&](auto parity, auto first, index_t k) {
+            constexpr index_t cur = parity.value;
+            if constexpr(Rotated)
+                cp_I1<cur, first.value>(consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+            else
+                c_I1<cur>(consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+            if constexpr(first.value)
+                wasp_detail::wasp_barrier_maybe();  // first mid
+            else
+                __builtin_amdgcn_sched_barrier(0);  // wave-local instruction ordering
+            if constexpr(Rotated)
+                cp_I2<cur>(consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+            else
+                c_I2<cur>(consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+            wasp_detail::wasp_barrier_maybe();
+        };
+        stage(number<0>{}, number<1>{}, 0);
+        for(index_t k = 1; k < num_loop - 1; k += 2)
+        {
+            stage(number<1>{}, number<0>{}, k);
+            stage(number<0>{}, number<0>{}, k + 1);
+        }
+
+        const index_t last = num_loop - 1;
+        if constexpr(Rotated)
+            cp_I1<1, false>(consumer_id, last, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+        else
+            c_I1<1>(consumer_id, last, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, diag, acc);
+        wasp_detail::wasp_barrier_maybe();  // final mid
+        if constexpr(Rotated)
+            mmac_half(a_regs, b_regs[1][0], acc);
+        a_read_half_part<kAStageBytes, true, false>(a_rb, a_regs);
+        a_read_half_part<kAStageBytes, true, true>(a_rb, a_regs);
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        // With post-K stores, persona C still computes Q3 before the final
+        // end. Fused stores need that barrier before reusing the A ring.
+        constexpr bool end_before_q3 = Rotated || !std::is_same_v<FinalStore, null_type>;
+        if constexpr(end_before_q3)
+            wasp_detail::wasp_barrier_maybe();
+        mmac_half(a_regs, b_regs[1][1], acc, store, consumer_id);
+        if constexpr(!end_before_q3)
+            wasp_detail::wasp_barrier_maybe();
     }
 
     // Persona C driver: two intervals per k-stage, mid barrier between them.
@@ -1082,14 +1196,14 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                                                  const AReadBases& a_rb,
                                                  wasp_detail::buffer_rsrc_t b_rsrc,
                                                  const BPairs& b_pairs,
-                                                 wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                                                 wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                                                 wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                                                 wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                                                  wasp_detail::WaspVmemDiag& vmem_diag,
                                                  AccTile& acc) const
     {
         for(index_t k = 0; k < num_loop; k += 2)
         {
-            c_I1<0>(consumer_id, k, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+            c_I1<0>(consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
             wasp_detail::wasp_barrier_maybe();   // BAR(k).mid (bare, like the reference)
             c_I2<0>(consumer_id,
                     k,
@@ -1105,7 +1219,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             if(k + 1 < num_loop)
             {
                 c_I1<1>(
-                    consumer_id, k + 1, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                    consumer_id, k + 1, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k+1).mid
                 c_I2<1>(consumer_id,
                         k + 1,
@@ -1132,8 +1246,8 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                                                    const AReadBases& a_rb,
                                                    wasp_detail::buffer_rsrc_t b_rsrc,
                                                    const BPairs& b_pairs,
-                                                   wasp_detail::stage16_t (&b_regs)[2][2][WaspAccTile::kNIters],
-                                                   wasp_detail::stage16_t (&a_regs)[WaspAccTile::kMIters],
+                                                   wasp_detail::stage16_t (&b_regs)[2][2][AccTile::kNIters],
+                                                   wasp_detail::stage16_t (&a_regs)[AccTile::kMIters],
                                                    wasp_detail::WaspVmemDiag& vmem_diag,
                                                    AccTile& acc) const
     {
@@ -1144,7 +1258,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         if((num_loop & 1) != 0)
         {
             cp_I1<0, /*IS_FIRST=*/true>(
-                consumer_id, 0, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                consumer_id, 0, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
             wasp_detail::wasp_barrier_maybe();   // BAR(0).mid
             cp_I2<0>(
                 consumer_id, 0, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
@@ -1152,7 +1266,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             for(index_t k = 1; k < num_loop; k += 2)
             {
                 cp_I1<1, false>(
-                    consumer_id, k, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                    consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k).mid
                 cp_I2<1>(consumer_id,
                          k,
@@ -1166,7 +1280,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                          acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k).end
                 cp_I1<0, false>(
-                    consumer_id, k + 1, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                    consumer_id, k + 1, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k+1).mid
                 cp_I2<0>(consumer_id,
                          k + 1,
@@ -1187,7 +1301,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         else
         {
             cp_I1<0, /*IS_FIRST=*/true>(
-                consumer_id, 0, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                consumer_id, 0, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
             wasp_detail::wasp_barrier_maybe();   // BAR(0).mid
             cp_I2<0>(
                 consumer_id, 0, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
@@ -1196,7 +1310,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             for(index_t k = 1; k < num_loop - 1; k += 2)
             {
                 cp_I1<1, false>(
-                    consumer_id, k, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                    consumer_id, k, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k).mid
                 cp_I2<1>(consumer_id,
                          k,
@@ -1210,7 +1324,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                          acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k).end
                 cp_I1<0, false>(
-                    consumer_id, k + 1, num_loop, a_rb, b_regs, a_regs, vmem_diag, acc);
+                    consumer_id, k + 1, num_loop, a_rb, b_rsrc, b_pairs, b_regs, a_regs, vmem_diag, acc);
                 wasp_detail::wasp_barrier_maybe();   // BAR(k+1).mid
                 cp_I2<0>(consumer_id,
                          k + 1,
@@ -1227,7 +1341,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             cp_I1<1, false>(consumer_id,
                             num_loop - 1,
                             num_loop,
-                            a_rb,
+                            a_rb, b_rsrc, b_pairs,
                             b_regs,
                             a_regs,
                             vmem_diag,
@@ -1252,24 +1366,14 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
     // ------------------------------------------------------------------
     // Role-split entry point.
     //
-    // Overlapping double-barrier cadence (two barriers per stage, A then B):
+    // The prologue publishes A(0). In stage s the producer issues A(s+1)
+    // into the opposite slot and waits for its DMA before end(s). All
+    // consumers have drained their reads of A(s) before that same end(s),
+    // including C' whose deferred multiplication uses a VGPR fragment.
+    // Only then can the producer overwrite slot s%2 with A(s+2).
     //
-    //   producer : issue(0)
-    //              for k: wait vmcnt | BAR_A(k) | issue(k+1) | BAR_B(k)
-    //   consumer : for k:             BAR_A(k) | consume(k)  | BAR_B(k)
-    //
-    // BAR_A(k) publishes stage k: the producer has drained the stage-k DMA
-    // (vmcnt) before it, so the consumer reads a complete slab after it.
-    // issue(k+1) is started straight after BAR_A(k), into the OTHER ring slot
-    // ((k+1)%2 != k%2), so its global->LDS DMA runs UNDER the consumers' compute
-    // of stage k. BAR_B(k) then proves the consumers are done reading slot k%2
-    // before the producer refills it at issue(k+2) next iteration. Both roles
-    // run exactly 2*num_loop barriers, in the same A,B order, so the split stays
-    // legal.
-    //
-    // The two slots are the whole point of the ring: with a single slot the
-    // producer could not stage k+1 while k is being read. The barrier carries
-    // the double-buffer handshake; the DMA's own vmcnt carries completion.
+    // All roles execute the same sequence. Paired stages retain the first
+    // and last mid and every end; the generic schedule retains every mid.
     //
     // The entry barrier drains the PREVIOUS tile's epilogue, which borrows the
     // whole 64 KB buffer: without it this tile's issue(0) would overwrite A
@@ -1371,6 +1475,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
         return acc;
     }
 
+    template <typename FinalStore = null_type, bool PairedStages = !std::is_same_v<FinalStore, null_type>>
     CK_TILE_DEVICE void run_raw_into(const ADataType* a_base,
                                      index_t lda,
                                      index_t m_valid,
@@ -1380,21 +1485,25 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                                      index_t b_n_origin,
                                      index_t num_loop,
                                      AccTile& acc,
-                                     void* p_smem) const
+                                     void* p_smem,
+                                     const FinalStore& store = {},
+                                     std::bool_constant<PairedStages> = {}) const
     {
         char* const lds   = static_cast<char*>(p_smem);
         const index_t wid = get_warp_id();
+        static_assert(PairedStages || std::is_same_v<FinalStore, null_type>,
+                      "The fused writeback requires the paired final stage");
 
         wasp_detail::WaspVmemDiag vmem_diag{};
 
-        // CACHE_SWIZZLE descriptor over this tile's B (built once per tile, not
-        // per k-stage). STRIDE = the row pitch in bytes; size bounds the SRD to
-        // the group's remaining N (b_n_len - b_n_origin).
+        // The SRD range uses the physical pitch; only the index and STRIDE
+        // encoding change. All of these values are invariant across K stages.
         const uint32_t b_pitch_bytes = static_cast<uint32_t>(b_n_stride) * sizeof(uint16_t);
         const uint32_t b_size_bytes =
             static_cast<uint32_t>(b_n_len - b_n_origin) * b_pitch_bytes;
+        const auto b_row = wasp_detail::consumer_row_address(b_pitch_bytes);
         const wasp_detail::buffer_rsrc_t b_rsrc =
-            wasp_detail::wasp_make_buffer_rsrc(b_base, b_pitch_bytes, b_size_bytes,
+            wasp_detail::wasp_make_buffer_rsrc(b_base, b_row.stride, b_size_bytes,
                                                /*allow_swizzle=*/true);
         // Built once per tile, not per k-stage: the prefetch's SRD. Its data is
         // consumed by the k loop's MMACs one stage later (see the interval
@@ -1408,36 +1517,45 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             // outside the k loop (see AProdSrc / make_a_prod_src).
             const auto a_src = make_a_prod_src(a_base, lda, m_valid, wid);
 
-            // hipc's producer shape: issue first, then the barrier pair --
-            // BAR(k).mid is a rendezvous, BAR(k).end is what PUBLISHES A(k+1)
-            // (this role has waited for that DMA in front of it). The consumers'
-            // stage k+1 starts on the far side of that barrier.
-            producer_fill(a_src, 0, wid);                     // issue stage 0
+            // All roles rendezvous twice in the prologue to publish A(0).
+            producer_fill(a_src, 0, 0, wid);                     // issue stage 0
             wasp_detail::wasp_barrier_maybe();               // BAR prologue.mid
             wasp_detail::wasp_wait_vmcnt0();                 // A(0) landed
             wasp_detail::wasp_barrier_maybe();               // BAR prologue.end: publish A(0)
 
-            for(index_t k = 0; k + 1 < num_loop; ++k)
-            {
-                // Issuing k+1 here instead of after the barrier buys its DMA a
-                // whole extra interval to land (it is confirmed below), and the
-                // slot it writes -- (k+1)%2 -- was last read by the consumers in
-                // stage k-1, i.e. one full interval before this issue.
-                producer_fill(a_src, k + 1, wid);             // issue k+1 -> slot (k+1)%2
+            // end(s) publishes A(s+1) after its DMA wait. Every consumer has
+            // drained its reads of A(s) by then, so that slot can be reused.
+            auto advance = [&](index_t next, index_t slot, auto keep_mid) {
+                producer_fill(a_src, next, slot, wid);
 #if defined(CK_TILE_GROUPED_GEMM_WASP_VMEM_WAIT_COUNT)
-                if(k + 1 == wasp_detail::kVmemSampleStage)
+                if(next == wasp_detail::kVmemSampleStage)
                 {
                     vmem_diag.issued_at = wasp_detail::wasp_memtime();
                     vmem_diag.issued = true;
                 }
 #endif
-                wasp_detail::wasp_barrier_maybe();           // BAR(k).mid
-                wasp_detail::wasp_wait_vmcnt0_producer(vmem_diag, k + 1); // A(k+1) landed
-                wasp_detail::wasp_barrier_maybe();           // BAR(k).end: publish A(k+1)
+                if constexpr(keep_mid.value)
+                    wasp_detail::wasp_barrier_maybe();
+                wasp_detail::wasp_wait_vmcnt0_producer(vmem_diag, next);
+                wasp_detail::wasp_barrier_maybe();
+            };
+            if constexpr(PairedStages)
+            {
+                advance(1, 1, number<1>{});  // stage 0 keeps its mid
+                for(index_t k = 1; k < num_loop - 1; k += 2)
+                {
+                    advance(k + 1, 0, number<0>{});
+                    advance(k + 2, 1, number<0>{});
+                }
+            }
+            else
+            {
+                for(index_t next = 1; next < num_loop; ++next)
+                    advance(next, next % kNumStages, number<1>{});
             }
 
             // The final stage has no successor to issue, but still completes
-            // the same barrier/wait sequence as every other stage.
+            // both boundary barriers on every path.
             if(num_loop > 0)
             {
                 wasp_detail::wasp_barrier_maybe();           // BAR(k).mid
@@ -1458,7 +1576,7 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             // The A fragment file is owned HERE, not by the per-stage body: the
             // C' persona's deferred MMAC consumes it one stage after the read
             // that filled it (see cp_I1).
-            wasp_detail::stage16_t a_regs[WaspAccTile::kMIters];   // one whole K-half
+            wasp_detail::stage16_t a_regs[AccTile::kMIters];   // one whole K-half
             // Per-lane addressing values, computed once per item and shared by
             // the interval bodies, so the K loop carries only the reference
             // kernel's A bases and B index pairs.
@@ -1472,10 +1590,10 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
                                   rowbase + (((colg + 4u) ^ r7) * 16u)};
             const uint32_t nrow  = static_cast<uint32_t>(consumer_id) * 32u + row;
             const uint32_t inrow = colg * 16u;
-            const BPairs b_pr{(static_cast<uint64_t>(inrow) << 32) | nrow,
-                              (static_cast<uint64_t>(inrow) << 32) | (nrow + 16u)};
+            const BPairs b_pr{(static_cast<uint64_t>(inrow) << 32) | (nrow * b_row.index_scale),
+                              (static_cast<uint64_t>(inrow) << 32) | ((nrow + 16u) * b_row.index_scale)};
             // Destination of the prefetch, double buffered [parity][k-half][n].
-            wasp_detail::stage16_t b_regs[2][2][WaspAccTile::kNIters];
+            wasp_detail::stage16_t b_regs[2][2][AccTile::kNIters];
             // Prime B(0); Q0 waits for it after the matching prologue barriers.
             if(num_loop > 0)
             {
@@ -1485,7 +1603,16 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             wasp_detail::wasp_barrier_maybe();               // BAR prologue.end
 
             // waves 0..3 -> C, 4..7 -> C'
-            if(consumer_id < kConsumerSplitWave)
+            if constexpr(PairedStages)
+            {
+                if(consumer_id < kConsumerSplitWave)
+                    consumer_run_even<false>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
+                                             b_regs, a_regs, vmem_diag, acc, store);
+                else
+                    consumer_run_even<true>(consumer_id, num_loop, a_rb, b_rsrc, b_pr,
+                                            b_regs, a_regs, vmem_diag, acc, store);
+            }
+            else if(consumer_id < kConsumerSplitWave)
             {
                 consumer_run_c(
                     consumer_id, num_loop, a_rb, b_rsrc, b_pr, b_regs, a_regs, vmem_diag, acc);
@@ -1497,21 +1624,10 @@ struct GemmPipelineAgBgCrWasp : public GemmPipelineAgBgCrCompV3<Problem, Policy>
             }
         }
 
-        // Drain barrier before the epilogue.
-        //
-        // The epilogue borrows the whole 64 KB buffer to stage its output: its
-        // 8 per-consumer slabs tile the ENTIRE LDS, so consumer 0..3 write over
-        // the very region (the first A stage) that consumer 4..7 are still
-        // reading A from. Without this barrier a consumer that finishes its K
-        // loop early corrupts the A operands of the consumers that have not,
-        // which shows up as the second half of the N range being garbage while
-        // the first half is exact.
-        //
-        // It has to live HERE rather than in the epilogue: the epilogue runs
-        // only for the consumer waves, so a barrier inside it would never be
-        // reached by the producers. Every wave arrives here, the producers then
-        // fall through into the epilogue and return immediately.
-        wasp_detail::wasp_sync_lds_maybe();
+        // Standalone stores borrow LDS after all roles have finished reading A.
+        // The fused path already has that guarantee at the final end barrier.
+        if constexpr(std::is_same_v<FinalStore, null_type>)
+            wasp_detail::wasp_sync_lds_maybe();
 
 #if defined(CK_TILE_GROUPED_GEMM_WASP_VMEM_WAIT_COUNT)
         if(get_lane_id() == 0)

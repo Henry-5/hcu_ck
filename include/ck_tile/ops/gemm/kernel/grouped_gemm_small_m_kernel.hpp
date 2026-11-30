@@ -25,34 +25,49 @@ struct GroupedGemmSmallMConfig
     index_t lds_stages = 0;
     bool direct_to_lds = false;
     bool striped = false;
+    SmallMStripePolicy stripe_policy = SmallMStripePolicy::Standard;
 };
 
 // Uniform BF16 NT groups, gfx936 only. Selection is deterministic and does not
 // benchmark or inspect device memory. M=64 has dedicated prefetch/tile rules;
-// M=128/256 use cooperative LDS staging, with stripe for M=256 and K>4096;
+// M=128/256 use cooperative or stripe staging;
 // other M>32 cases retain 32-row tiles.
 CK_TILE_HOST GroupedGemmSmallMConfig select_grouped_gemm_small_m_config(index_t groups,
                                                                         index_t m,
                                                                         index_t n,
                                                                         index_t k)
 {
-    // Long reductions amortize a 256x256 CTA; each wave owns disjoint M rows.
-    if(m == 256 && k > 4096)
-        return {32, 256, 64, 8, false, 8, 1, 2, false, true};
+    constexpr uint64_t compute_units = 80;
+    const auto rounds = [](uint64_t blocks) { return (blocks + compute_units - 1) / compute_units; };
     if(m == 128 || m == 256)
     {
-        // Wave quantization model for the 80-CU gfx936 tuning target. Each term
-        // is the number of complete GPU scheduling rounds for a candidate grid.
         const uint64_t blocks256 = uint64_t(groups) * ((uint64_t(n) + 255) / 256);
-        const auto rounds        = [](uint64_t blocks) { return (blocks + 79) / 80; };
+        const uint64_t blocks128 = uint64_t(groups) * ((uint64_t(n) + 127) / 128);
+        if(k > 4096)
+        {
+            // All waves share a 32 KiB B panel per stage. The narrower N tile
+            // doubles stage K and halves the output work per CTA.
+            if(m == 128)
+                return {32, 128, 128, 4, false, 4, 1, 2, false, true};
+            if(rounds(blocks128) < 2 * rounds(blocks256))
+                return {32, 128, 128, 8, false, 8, 1, 2, false, true};
+
+            // The packed pitch estimates the B access pattern. The kernel
+            // derives the descriptor and all addresses from the actual ldb.
+            const uint32_t pitch = uint32_t(k) * 2;
+            auto policy = SmallMStripePolicy::Standard;
+            if((pitch & (pitch - 1)) != 0)
+                policy = pitch % 4096 == 0 ? SmallMStripePolicy::FactorBStride
+                                           : SmallMStripePolicy::DeferA;
+            return {32, 256, 64, 8, false, 8, 1, 2, false, true, policy};
+        }
         const GroupedGemmSmallMConfig four{64, 64, 64, 4, false, 2, 2, 2};
         const GroupedGemmSmallMConfig eight{64, 64, 32, 8, false, 2, 4, 2};
         const GroupedGemmSmallMConfig sixteen{64, 64, 32, 16, false, 4, 4, 2};
         if(m == 128)
         {
-            const uint64_t blocks128 = uint64_t(groups) * ((uint64_t(n) + 127) / 128);
             const bool fewer_rounds  = 4 * rounds(blocks128) > 7 * rounds(blocks256);
-            const bool wider_tile    = blocks256 <= 160 || k <= 512 || (k >= 6144 && n >= 6144);
+            const bool wider_tile    = blocks256 <= 160 || k <= 512;
             return fewer_rounds && wider_tile ? eight : four;
         }
         const uint64_t r16 = rounds(blocks256), r8 = rounds(2 * blocks256);
@@ -85,6 +100,11 @@ CK_TILE_HOST GroupedGemmSmallMConfig select_grouped_gemm_small_m_config(index_t 
             return {64, 64, 64, 2};
         if(k <= 2048 && columns <= 6144)
             return {64, 32, 64, 4, true};
+        // Four DMA waves cover 128 columns per CTA. Keep register staging on
+        // short reductions and on grids too small to fill four 80-CU rounds.
+        const uint64_t dma_blocks = 2 * uint64_t(groups) * ((uint64_t(n) + 127) / 128);
+        if(k >= 2048 && k <= 4096 && dma_blocks >= 4 * compute_units)
+            return {32, 32, 128, 4, false, 0, 0, 0, true};
         // Two waves reduce LDS/block from 64 KiB to 32 KiB. Longer reductions
         // retain four waves; both end the current payload before prefetch.
         return k <= 4096 ? GroupedGemmSmallMConfig{32, 32, 128, 2, true}
@@ -247,23 +267,24 @@ CK_TILE_HOST void launch_grouped_gemm_small_m_cooperative_policy(
 }
 
 // The caller establishes gfx936/BF16/NT and common M/N/K for all descriptors.
-template <int Waves, bool FactorPitch>
+template <int Waves, bool FactorPitch, int StageK = 64,
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
 __global__ __launch_bounds__(Waves * 64)
 void grouped_gemm_small_m_stripe_kernel(const ck_tile::GemmTransKernelArg* args)
 {
 #if defined(__gfx936__)
-    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true>;
+    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy>;
     __shared__ __align__(16) char smem[P::SmemBytes];
     const auto& p = args[blockIdx.y].group_karg;
     constexpr int BlockM = 32 * Waves;
     const int mt = (p.M + BlockM - 1) / BlockM;
     const int mb = (blockIdx.x % mt) * BlockM;
-    const int nb = (blockIdx.x / mt) * 256;
+    const int nb = (blockIdx.x / mt) * P::BlockN;
     const int mv = ck_tile::min(p.M - mb, BlockM);
     const auto* a = static_cast<const ck_tile::bf16_t*>(p.as_ptr[0]) + size_t(mb) * p.stride_As[0];
     const auto* b = static_cast<const ck_tile::bf16_t*>(p.bs_ptr[0]);
     auto* c = static_cast<ck_tile::bf16_t*>(p.e_ptr) + size_t(mb) * p.stride_E;
-    if(p.K % 64 == 0)
+    if(p.K % StageK == 0)
         P::template Run<true>(a, b, c, mv, p.N, p.K, p.stride_As[0], p.stride_Bs[0], p.stride_E, nb, smem);
     else
         P::template Run<false>(a, b, c, mv, p.N, p.K, p.stride_As[0], p.stride_Bs[0], p.stride_E, nb, smem);
@@ -271,11 +292,13 @@ void grouped_gemm_small_m_stripe_kernel(const ck_tile::GemmTransKernelArg* args)
     (void)args;
 #endif
 }
-template <int Waves, bool FactorPitch>
+template <int Waves, bool FactorPitch, int StageK = 64,
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
 CK_TILE_HOST void launch_grouped_gemm_small_m_stripe(const ck_tile::GemmTransKernelArg* args, int g, int m, int n, hipStream_t stream)
 {
-    const int tiles = ((m + 32 * Waves - 1) / (32 * Waves)) * ((n + 255) / 256);
-    grouped_gemm_small_m_stripe_kernel<Waves, FactorPitch><<<dim3(tiles, g), dim3(Waves * 64), 0, stream>>>(args);
+    using P = GemmPipelineAgBgCrSmallMStripe<Waves, true, true, StageK, Policy>;
+    const int tiles = ((m + 32 * Waves - 1) / (32 * Waves)) * ((n + P::BlockN - 1) / P::BlockN);
+    grouped_gemm_small_m_stripe_kernel<Waves, FactorPitch, StageK, Policy><<<dim3(tiles, g), dim3(Waves * 64), 0, stream>>>(args);
 }
 
 // Descriptors use existing GemmTransKernelArg storage; block_start/end are
@@ -297,7 +320,18 @@ CK_TILE_HOST hipError_t launch_grouped_gemm_small_m(const GemmTransKernelArg* ar
     const auto cfg = select_grouped_gemm_small_m_config(groups, m, n, k);
     if(cfg.striped)
     {
-        launch_grouped_gemm_small_m_stripe<8, true>(args, groups, m, n, stream);
+        if(cfg.waves == 4)
+            launch_grouped_gemm_small_m_stripe<4, true, 128>(args, groups, m, n, stream);
+        else if(cfg.k == 128)
+            launch_grouped_gemm_small_m_stripe<8, true, 128>(args, groups, m, n, stream);
+        else if(cfg.stripe_policy == SmallMStripePolicy::DeferA)
+            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::DeferA>(
+                args, groups, m, n, stream);
+        else if(cfg.stripe_policy == SmallMStripePolicy::FactorBStride)
+            launch_grouped_gemm_small_m_stripe<8, true, 64, SmallMStripePolicy::FactorBStride>(
+                args, groups, m, n, stream);
+        else
+            launch_grouped_gemm_small_m_stripe<8, true>(args, groups, m, n, stream);
         return hipGetLastError();
     }
     if(cfg.m_waves != 0)
@@ -308,7 +342,9 @@ CK_TILE_HOST hipError_t launch_grouped_gemm_small_m(const GemmTransKernelArg* ar
     }
     if(cfg.direct_to_lds)
     {
-        if(cfg.waves == 2)
+        if(cfg.waves == 4)
+            launch_grouped_gemm_small_m_config<32,32,128,4,false,true>(args,groups,m,n,stream);
+        else if(cfg.waves == 2)
             launch_grouped_gemm_small_m_config<32,16,128,2,false,true>(args,groups,m,n,stream);
         else
             launch_grouped_gemm_small_m_config<32,16,128,1,false,true>(args,groups,m,n,stream);

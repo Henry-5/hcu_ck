@@ -120,7 +120,7 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 21> expected{{
+    constexpr std::array<CandidateExpected, 23> expected{{
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BW_FAMILY_SELECTED_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_BW_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
@@ -232,6 +232,18 @@ int main()
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_WASP_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_PREFILL_UNIFORM_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
     }};
     std::set<std::string> names;
     bool passed = true;
@@ -261,6 +273,19 @@ int main()
     const auto target = ck_tile::get_hcu_target_enum();
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
+        auto prefill = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
+                                            8, 2048, 4096, 7168);
+        prefill.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;
+        auto plan = make_selection();
+        passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(&prefill, &plan) == 0;
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+        passed &= plan.instance_id == CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1;
+#else
+        passed &= plan.instance_id != CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1;
+#endif
+        for(auto word : plan.reserved)
+            passed &= word == 0;
         auto small_m = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
                                             CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
                                             3, 32, 257, 136);

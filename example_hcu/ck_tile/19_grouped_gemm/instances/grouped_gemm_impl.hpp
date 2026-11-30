@@ -28,6 +28,18 @@
 
 namespace {
 
+inline ck_tile::GroupedGemmWaspShape
+grouped_gemm_wasp_common_shape(const std::vector<ck_tile::GroupedGemmHostArgs>& groups)
+{
+    if(groups.empty() || groups.front().M < 2048)
+        return {};
+    const auto& first = groups.front();
+    for(const auto& desc : groups)
+        if(desc.M != first.M || desc.N != first.N || desc.K != first.K)
+            return {};
+    return {first.M, first.N, first.K};
+}
+
 template <typename BaseKernel, int Tag>
 struct GroupedGemmKernelTagged : BaseKernel
 {
@@ -523,6 +535,9 @@ int run_grouped_gemm_c_impl(const ck_tile_hcu_grouped_gemm_desc* descs,
                     ck_tile::integer_divide_ceil(arg.N, GemmConfig::N_Tile) * arg.k_batch;
             }
 
+            ck_tile::GroupedGemmWaspShape common_shape{};
+            if constexpr(GemmConfig::Pipeline == CK_TILE_PIPELINE_COMPUTE_WASP)
+                common_shape = grouped_gemm_wasp_common_shape(gemm_descs_vec);
             grouped_gemm_tileloop<GemmConfig,
                                   ALayout,
                                   BLayout,
@@ -539,7 +554,8 @@ int run_grouped_gemm_c_impl(const ck_tile_hcu_grouped_gemm_desc* descs,
                                                                              CLayout>(gemm_descs_vec),
                                              splitk,
                                              0,
-                                             flat_grid_size);
+                                             flat_grid_size,
+                                             common_shape);
         }
         else
         {
@@ -931,7 +947,8 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                             const std::vector<std::pair<void*, std::size_t>>& output_resets,
                             bool splitk,
                             std::uint32_t requested_num_cu,
-                            ck_tile::index_t flat_grid_size)
+                            ck_tile::index_t flat_grid_size,
+                            ck_tile::GroupedGemmWaspShape common_shape)
 {
     using GemmShape = ck_tile::TileGemmShape<
         ck_tile::sequence<GemmConfig::M_Tile, GemmConfig::N_Tile, GemmConfig::K_Tile>,
@@ -968,19 +985,14 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
         constexpr auto scheduler        = GemmConfig::Scheduler;
         constexpr auto memory_operation = memory_operation_.value;
 
-        using UniversalGemmProblem = ck_tile::UniversalGemmPipelineProblem<ADataType,
-                                                                           BDataType,
-                                                                           AccDataType,
-                                                                           GemmShape,
-                                                                           GemmUniversalTraits,
-                                                                           scheduler,
-                                                                           true,
-                                                                           ck_tile::TailNumber::Full,
-                                                                           ck_tile::null_type,
-                                                                           ck_tile::null_type,
-                                                                           use_fixed_padding_vectors,
-                                                                           padding_vector_size,
-                                                                           padding_vector_size>;
+        // The tail uses the same problem traits with a smaller CTA and warp grid.
+        auto problem_for_shape = [&](auto shape) {
+            return ck_tile::UniversalGemmPipelineProblem<
+                ADataType, BDataType, AccDataType, decltype(shape), GemmUniversalTraits,
+                scheduler, true, ck_tile::TailNumber::Full, ck_tile::null_type, ck_tile::null_type,
+                use_fixed_padding_vectors, padding_vector_size, padding_vector_size>{};
+        };
+        using UniversalGemmProblem = decltype(problem_for_shape(GemmShape{}));
 
         using GemmPipeline = typename PipelineTypeTraits<
             GemmConfig::Pipeline>::template GemmPipeline<UniversalGemmProblem>;
@@ -1052,7 +1064,7 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
             KernelBase,
             GroupedGemmKernelTagged<KernelBase, UniqueKernelTag>>;
 
-        if constexpr(ck_tile::is_grouped_gemm_wasp_pipeline<GemmPipeline>::value)
+        if constexpr(GemmConfig::Pipeline == CK_TILE_PIPELINE_COMPUTE_WASP)
         {
             static_assert(memory_operation == ck_tile::memory_operation_enum::set,
                           "Wasp grouped GEMM only supports direct output stores");
@@ -1063,23 +1075,98 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
             }
 
             constexpr dim3 blocks = Kernel::BlockSize();
-            const dim3 grids{static_cast<unsigned int>(flat_grid_size), 1, 1};
-            if(s.log_level_ > 0)
+            auto block_count = flat_grid_size;
+            if constexpr(GemmConfig::WaspPersistentTiles)
             {
-                std::cout << "Launching Wasp grouped GEMM with exact grid: {" << grids.x
-                          << ", 1, 1}, blocks: {" << blocks.x << ", 1, 1}" << std::endl;
+                block_count = std::min(block_count, ck_tile::get_available_compute_units(s));
             }
-
-            using WaspKernel = ck_tile::GroupedGemmWaspKernel<Kernel>;
-            const auto kernel = ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
-                WaspKernel{},
-                grids,
-                blocks,
-                0,
-                ck_tile::cast_pointer_to_constant_address_space(kargs_ptr),
-                num_groups);
-            ave_time = ck_tile::launch_kernel(s, kernel);
-            return ave_time;
+            const dim3 grids{static_cast<unsigned int>(block_count), 1, 1};
+            const auto traversal = ck_tile::make_grouped_gemm_wasp_traversal(num_groups, common_shape);
+            auto head = flat_grid_size;
+            if constexpr(!GemmConfig::WaspPersistentTiles)
+            {
+                if(ck_tile::grouped_gemm_wasp_short_n_fast(num_groups, common_shape))
+                {
+                    // At short K use direct tile coordinates and finish the K loop before storing.
+                    using ShortKernel = ck_tile::GroupedGemmWaspKernel<Kernel, ck_tile::null_type, true>;
+                    const dim3 grid{static_cast<unsigned>(common_shape.n / GemmConfig::N_Tile),
+                                    static_cast<unsigned>(common_shape.m / GemmConfig::M_Tile),
+                                    static_cast<unsigned>(num_groups)};
+                    return ck_tile::launch_kernel(s,
+                        ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
+                            ShortKernel{}, grid, blocks, 0,
+                            ck_tile::cast_pointer_to_constant_address_space(kargs_ptr)));
+                }
+                if(ck_tile::grouped_gemm_wasp_tail_tuned(num_groups, common_shape))
+                    head = ck_tile::grouped_gemm_wasp_main_tiles(
+                        flat_grid_size, ck_tile::get_available_compute_units(s));
+            }
+            return GemmEpilogue::LaunchWithStoreSchedule(common_shape.k, [&](auto final_store, auto paired_stages) {
+                using WaspKernel = std::conditional_t<GemmConfig::WaspPersistentTiles,
+                    ck_tile::GroupedGemmWaspPersistentKernel<Kernel, decltype(final_store), decltype(paired_stages)::value>,
+                    ck_tile::GroupedGemmWaspKernel<Kernel, decltype(final_store), decltype(paired_stages)::value>>;
+                constexpr bool fused_store = !std::is_same_v<decltype(final_store), ck_tile::null_type>;
+                if constexpr(!GemmConfig::WaspPersistentTiles && decltype(paired_stages)::value &&
+                             fused_store)
+                {
+                    if(head < flat_grid_size)
+                    {
+                        using TailShape = ck_tile::TileGemmShape<
+                            ck_tile::sequence<128, 128, 64>, ck_tile::sequence<1, 4, 1>,
+                            typename GemmShape::WarpTile>;
+                        using TailProblem = decltype(problem_for_shape(TailShape{}));
+                        using TailPipeline = ck_tile::GemmPipelineAgBgCrWasp<TailProblem>;
+                        using TailPartitioner = ck_tile::GemmSpatiallyLocalTilePartitioner<
+                            TailShape, GemmConfig::TileParitionerGroupNum, GemmConfig::TileParitionerM01>;
+                        using TailEpilogue = GroupedGemmWaspStoreEpilogue<AccDataType, CDataType, TailPipeline>;
+                        using TailKernel = ck_tile::GroupedGemmKernel<TailPartitioner, TailPipeline, TailEpilogue>;
+                        using Tail = ck_tile::GroupedGemmWaspKernel<TailKernel, typename TailEpilogue::template ChunkStore<true>>;
+                        constexpr auto tail_blocks = TailKernel::BlockSize();
+                        const auto descs = ck_tile::cast_pointer_to_constant_address_space(kargs_ptr);
+                        const auto mt = common_shape.m / GemmConfig::M_Tile;
+                        const auto nt = common_shape.n / GemmConfig::N_Tile;
+                        const unsigned int tail_count = (flat_grid_size - head) * 4;
+                        if(s.log_level_ > 0)
+                            std::cout << "WASP main CTAs (256x256): " << head
+                                      << ", tail CTAs (128x128): " << tail_count << std::endl;
+                        return ck_tile::launch_kernel(s,
+                            ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
+                                WaspKernel{}, dim3(head), blocks, 0, descs,
+                                ck_tile::GroupedGemmWaspTileRange{0, mt, nt}, traversal),
+                            ck_tile::make_kernel<tail_blocks.x, GemmConfig::kBlockPerCu>(
+                                Tail{}, dim3(tail_count), tail_blocks, 0, descs,
+                                ck_tile::GroupedGemmWaspTileRange{head, mt, nt}, traversal));
+                    }
+                }
+                if(s.log_level_ > 0)
+                {
+                    std::cout << "Launching Wasp grouped GEMM with "
+                              << (GemmConfig::WaspPersistentTiles ? "persistent" : "exact")
+                              << " grid: {" << grids.x
+                              << ", 1, 1}, blocks: {" << blocks.x << ", 1, 1}" << std::endl;
+                }
+                auto launch_grid = [&](auto wasp) {
+                    const auto kernel = ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
+                        wasp, grids, blocks, 0, ck_tile::cast_pointer_to_constant_address_space(kargs_ptr),
+                        num_groups, traversal);
+                    return ck_tile::launch_kernel(s, kernel);
+                };
+                if constexpr(!GemmConfig::WaspPersistentTiles && decltype(paired_stages)::value &&
+                             fused_store)
+                {
+                    const int early = ck_tile::grouped_gemm_wasp_early_b_loads(num_groups, common_shape);
+                    auto launch_prefetch = [&](auto count) {
+                        using Pipeline = typename GemmPipeline::template WithEarlyBLoads<decltype(count)::value>;
+                        return launch_grid(ck_tile::GroupedGemmWaspKernel<
+                            Kernel, decltype(final_store), true, Pipeline>{});
+                    };
+                    if(early == 1)
+                        return launch_prefetch(ck_tile::number<1>{});
+                    if(early == 2)
+                        return launch_prefetch(ck_tile::number<2>{});
+                }
+                return launch_grid(WaspKernel{});
+            });
         }
 
         constexpr dim3 blocks = Kernel::BlockSize();

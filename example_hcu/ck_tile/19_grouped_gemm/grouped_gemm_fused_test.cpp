@@ -2189,6 +2189,7 @@ CaseResult run_case(const Options& opt, const ShapeInfo& sh, int num_cu, hipStre
         return res;
     }
     const ck_tile::index_t flat_grid_size = WaspKernel::GridSize(hdescs).x;
+    const auto common_shape = grouped_gemm_wasp_common_shape(hdescs);
 
     DevBuf<ck_tile::GemmTransKernelArg> kargs_dev;
     if(!kargs_dev.Alloc(kargs.size()) ||
@@ -2215,7 +2216,7 @@ CaseResult run_case(const Options& opt, const ShapeInfo& sh, int num_cu, hipStre
                                          {},
                                          false,
                                          0,
-                                         flat_grid_size);
+                                         flat_grid_size, common_shape);
     }
     (void)hipDeviceSynchronize();
 
@@ -2242,7 +2243,7 @@ CaseResult run_case(const Options& opt, const ShapeInfo& sh, int num_cu, hipStre
                                          {},
                                          false,
                                          0,
-                                         flat_grid_size);
+                                         flat_grid_size, common_shape);
     }
     (void)hipEventRecord(ev1, stream);
     const hipError_t sync_err = hipEventSynchronize(ev1);
@@ -3009,14 +3010,10 @@ int run(int argc, char* argv[])
             return 2;
         }
         constexpr const char* stage_names[] = {
-            "bf16-convert",
-            "half0-lds-issue",
-            "half0-lds-drain",
-            "half0-lds-read+global-issue",
-            "inter-half-lds-drain",
-            "half1-lds-issue",
-            "half1-lds-drain",
-            "half1-lds-read+global-issue",
+            "chunk0-stage-stripes", "chunk0-drain-and-store",
+            "chunk1-stage-stripes", "chunk1-drain-and-store",
+            "chunk2-stage-stripes", "chunk2-drain-and-store",
+            "chunk3-stage-stripes", "chunk3-drain-and-store",
             "global-store-drain"};
         for(std::size_t stage = 0; stage < 9; ++stage)
         {
@@ -3146,10 +3143,12 @@ int run(int argc, char* argv[])
         const int m_tiles =
             (sh.lens[0] + static_cast<int>(WaspPartitioner::MPerBlock) - 1) /
             static_cast<int>(WaspPartitioner::MPerBlock);
-#if defined(CK_TILE_GROUPED_GEMM_WASP_REVERSE_CTA_ORDER)
         const int tile_count = m_tiles * n_tiles;
-#endif
-        std::printf("producer A wait by M tile (N-tile-fastest tile order%s):\n",
+        ck_tile::GroupedGemmWaspTraversal order{1, n_tiles, false, false};
+        if(sh.lens[0] >= 2048 &&
+           std::all_of(sh.lens.begin(), sh.lens.end(), [&](int m) { return m == sh.lens[0]; }))
+            order = ck_tile::make_grouped_gemm_wasp_traversal(sh.lens.size(), {sh.lens[0], sh.n, sh.k});
+        std::printf("producer A wait by M tile (selected tile order%s):\n",
 #if defined(CK_TILE_GROUPED_GEMM_WASP_REVERSE_CTA_ORDER)
                     ", reversed"
 #else
@@ -3162,14 +3161,15 @@ int run(int argc, char* argv[])
             uint64_t              vmcnt4_sum = 0;
             uint64_t              vmcnt2_sum = 0;
             uint64_t              wait_sum   = 0;
-            for(int n_tile = 0; n_tile < n_tiles; ++n_tile)
+            for(int cta = 0; cta < tile_count && cta < 1024; ++cta)
             {
-                const int tile_id = m_tile * n_tiles + n_tile;
 #if defined(CK_TILE_GROUPED_GEMM_WASP_REVERSE_CTA_ORDER)
-                const int cta = tile_count - 1 - tile_id;
+                const int tile_id = tile_count - 1 - cta;
 #else
-                const int cta = tile_id;
+                const int tile_id = cta;
 #endif
+                if(order.tile_at(tile_id, m_tiles, n_tiles).m != m_tile)
+                    continue;
                 for(int wave = 0; wave < 4; ++wave)
                 {
                     const auto& sample = samples[cta * 16 + wave];

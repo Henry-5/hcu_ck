@@ -77,6 +77,7 @@ struct GroupedGemmProblem
     // (including the last row's padding). The operation is C=AB, alpha=1/beta=0.
     // This summary has no pointers or strides, so the selector cannot verify it.
     bool small_m_inputs_are_compatible = false;
+    bool wasp_inputs_are_compatible = false;
 };
 
 // Policy is an explicit input so selection is deterministic and testable.
@@ -118,6 +119,7 @@ struct GroupedGemmSelectorPolicy
     bool enable_bf16_v7_nn = false;
     bool enable_bf16_v8_tn = false;
     bool enable_gfx936_small_m = true;
+    bool enable_gfx936_prefill_wasp = true;
 };
 
 // The v7 kernels carry their group table in the kernel argument, and that
@@ -152,6 +154,8 @@ enum class GroupedGemmInstanceId
     v7_bf16_nn                                     = 5000,
     v8_bf16_tn                                     = 5001,
     gfx936_bf16_nt_small_m                          = 6000,
+    gfx936_bf16_nt_prefill_wasp                     = 7000,
+    gfx936_bf16_nt_prefill_uniform256               = 7001,
 };
 
 enum class GroupedGemmCandidateFamily
@@ -162,6 +166,8 @@ enum class GroupedGemmCandidateFamily
     v4,
     v7,
     small_m,
+    wasp,
+    prefill_uniform,
 };
 
 struct GroupedGemmCandidateIdentity
@@ -171,7 +177,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 23>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -241,6 +247,12 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
         {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
          "small_m.selected",
          GroupedGemmCandidateFamily::small_m},
+        {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp,
+         "wasp.prefill.producer_a.256x256",
+         GroupedGemmCandidateFamily::wasp},
+        {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256,
+         "prefill.uniform.256x256x32",
+         GroupedGemmCandidateFamily::prefill_uniform},
     }};
 
 constexpr const GroupedGemmCandidateIdentity*
@@ -276,6 +288,8 @@ enum class GroupedGemmSelectionReason
     v4_n_aligned,
     v4_fallback,
     gfx936_bf16_nt_small_m = 6000,
+    gfx936_bf16_nt_prefill_wasp = 7000,
+    gfx936_bf16_nt_prefill_uniform256 = 7001,
 };
 
 struct GroupedGemmSelection
@@ -353,6 +367,31 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
     {
         return {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
                 GroupedGemmSelectionReason::gfx936_bf16_nt_small_m};
+    }
+
+    if(policy.enable_gfx936_prefill_wasp && problem.wasp_inputs_are_compatible &&
+       problem.arch == GroupedGemmArch::gfx936 && problem.data_type == GroupedGemmDataType::bf16 &&
+       problem.layout == GroupedGemmLayout::nt && !problem.group_lengths_are_ragged &&
+       !problem.may_have_empty_groups && problem.m.kind == GroupedGemmDimensionKind::common &&
+       problem.k.kind == GroupedGemmDimensionKind::common)
+    {
+        const auto m = problem.m.extent, n = problem.n.extent, k = problem.k.extent;
+        // The input SRDs and the flat tile grid must fit their device indices.
+        if(m >= 2048 && n % 256 == 0 && k % 64 == 0 &&
+           m <= INT32_MAX / 2 / k && n <= INT32_MAX / 2 / k &&
+           m <= INT32_MAX / n && (1 + (m - 1) / 256) <= INT32_MAX / (n / 256) / problem.group_count)
+        {
+            // The uniform kernel takes M/N/K and strides from the descriptors.
+            // Route one full N tile and 8..64 complete M tiles at short K.
+            if(problem.group_count == 64 && n == 256 && k == 512 &&
+               m <= 16384 && m % 256 == 0)
+            {
+                return {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256,
+                        GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_uniform256};
+            }
+            return {GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp,
+                    GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_wasp};
+        }
     }
 
     const auto effective_m = grouped_gemm_selector_m_extent(problem);

@@ -17,6 +17,10 @@
 #include <cstring>
 #include <string>
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+int launch_grouped_gemm_prefill_wasp(void*, int groups, int m, int n, int k, hipStream_t);
+int launch_grouped_gemm_prefill_uniform256(void*, int groups, int m, int n, int k, hipStream_t);
+#endif
 extern "C" int ck_tile_hcu_grouped_gemm_bw_family_fp16_device_args(
     void*, int, std::uint32_t, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bw_family_fp16_nn_device_args(
@@ -146,10 +150,19 @@ static_assert(static_cast<std::int32_t>(
                   ck_tile::GroupedGemmSelectionReason::gfx936_bf16_nt_small_m) ==
               CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1);
 
+static_assert(static_cast<std::uint32_t>(InstanceId::gfx936_bf16_nt_prefill_uniform256) ==
+              CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1);
+static_assert(static_cast<std::uint32_t>(ck_tile::GroupedGemmCandidateFamily::prefill_uniform) ==
+              CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_PREFILL_UNIFORM_V1);
+static_assert(static_cast<std::int32_t>(
+                  ck_tile::GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_uniform256) ==
+              CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_PREFILL_UNIFORM256_V1);
+
 constexpr std::uint32_t KnownProblemFlags =
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 |
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1 |
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1 |
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1;
 constexpr std::uint32_t KnownPolicyFlags =
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BW_FAMILY_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_V3_V1 |
@@ -282,6 +295,11 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     problem.small_m_inputs_are_compatible =
         (source->problem_flags &
          CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1) != 0;
+    problem.wasp_inputs_are_compatible =
+        (source->problem_flags & CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1) != 0;
+#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+    policy.enable_gfx936_prefill_wasp = false;
+#endif
     if((status = convert_dimension(source->m, problem.m)) != 0 ||
        (status = convert_dimension(source->n, problem.n)) != 0 ||
        (status = convert_dimension(source->k, problem.k)) != 0)
@@ -415,6 +433,20 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
 
     switch(instance_id)
     {
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+        return launch_grouped_gemm_prefill_uniform256(
+            device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent, stream);
+#else
+        break;
+#endif
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+        return launch_grouped_gemm_prefill_wasp(
+            device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent, stream);
+#else
+        break;
+#endif
     case ck_tile::GroupedGemmInstanceId::none: break;
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
@@ -546,6 +578,13 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     contract_flags     = 0;
     switch(id)
     {
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256:
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp:
+        architecture_mask = ArchGfx936;
+        data_type_mask = DTypeBf16;
+        layout_mask = LayoutNt;
+        contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1;
+        break;
     case ck_tile::GroupedGemmInstanceId::none: break;
     case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
         architecture_mask = ArchGfx936;

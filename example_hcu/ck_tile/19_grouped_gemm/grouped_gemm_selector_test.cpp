@@ -611,6 +611,52 @@ int run_table_tests()
     return failures;
 }
 
+int run_wasp_selection_tests()
+{
+    auto problem = make_fixed_m_problem(GroupedGemmArch::gfx936, GroupedGemmDataType::bf16,
+                                        GroupedGemmLayout::nt, 8, 4096, 6144, 2048);
+    problem.group_lengths_are_ragged = false;
+    problem.wasp_inputs_are_compatible = true;
+    constexpr auto wasp = GroupedGemmInstanceId::gfx936_bf16_nt_prefill_wasp;
+    for(int groups : {8, 16, 5})
+    {
+        problem.group_count = groups;
+        const auto selected = select_grouped_gemm_candidate(problem);
+        if(selected.instance_id != wasp ||
+           selected.reason != GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_wasp)
+            return 1;
+    }
+    auto narrow = problem;
+    narrow.group_count = 64;
+    narrow.n = GroupedGemmDimensionSummary::Common(256);
+    narrow.k = GroupedGemmDimensionSummary::Common(512);
+    constexpr auto uniform = GroupedGemmInstanceId::gfx936_bf16_nt_prefill_uniform256;
+    for(int m : {2048, 2304, 4096, 8192, 12288, 16384})
+    {
+        narrow.m = GroupedGemmDimensionSummary::Common(m);
+        const auto selected = select_grouped_gemm_candidate(narrow);
+        if(selected.instance_id != uniform ||
+           selected.reason != GroupedGemmSelectionReason::gfx936_bf16_nt_prefill_uniform256)
+            return 1;
+    }
+    narrow.m = GroupedGemmDimensionSummary::Common(2049);
+    if(select_grouped_gemm_candidate(narrow).instance_id != wasp)
+        return 1;
+    narrow.m = GroupedGemmDimensionSummary::Common(2048);
+    narrow.wasp_inputs_are_compatible = false;
+    if(select_grouped_gemm_candidate(narrow).instance_id == uniform)
+        return 1;
+    problem.wasp_inputs_are_compatible = false;
+    if(select_grouped_gemm_candidate(problem).instance_id == wasp)
+        return 1;
+    problem.wasp_inputs_are_compatible = true;
+    problem.m = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(4096);
+    if(select_grouped_gemm_candidate(problem).instance_id == wasp)
+        return 1;
+    std::cout << "SELECTOR_WASP_PASS\n";
+    return 0;
+}
+
 int run_small_m_tests()
 {
     GroupedGemmProblem baseline{};
@@ -779,7 +825,7 @@ int main(int argc, char* argv[])
 {
     try
     {
-        int failures = run_table_tests() + run_small_m_tests();
+        int failures = run_table_tests() + run_small_m_tests() + run_wasp_selection_tests();
         std::string golden_path;
         std::string diff_path;
         for(int i = 1; i < argc; ++i)

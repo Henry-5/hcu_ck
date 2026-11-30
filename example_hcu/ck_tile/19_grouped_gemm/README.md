@@ -4,6 +4,23 @@
 `DeviceGroupedGemm_*` library/factory 路径不同，也和
 `example_hcu/ck_tile/17_fused_moe` 下的 MoE 专用 group GEMM 不同。
 
+## BF16 NT prefill 的 WASP tile 遍历
+
+gfx936 的 producer-A WASP 使用 256×256 输出 tile。对满足 packed 描述符约定的
+同形状 prefill，device-args selector 通常返回实例 `7000`。当 G=64、N=256、K=512，
+且 M 由 8 到 64 个完整的 256 行 tile 组成时，选用实例 `7001`，
+由 8 个 wave 共同搬运 A/B 并计算。[uniform256 流水](grouped_gemm_prefill.md)
+调用方设置
+`CK_TILE_HCU_GROUPED_GEMM_PROBLEM_PREFILL_WASP_INPUTS_COMPATIBLE_V1` 表示输入满足该约定。
+实例选定后，WASP 的 host 启动代码根据 G、M、N、K 选择同一 GEMM 内的 CTA 遍历顺序，
+并将映射参数传给 kernel。`group_m`、`group_n` 以 CTA tile 为单位。
+`m_fast` 指定组内连续轴，`snake` 指定相邻带是否沿另一轴反向遍历。
+例如 A1123 选择 8×8 的组，组内 N 连续，相邻 N 带沿 M 反向。
+已测 shape 按 310 行四 producer 表的获胜遍历选择，其他 prefill shape 优先沿较短的 tile 轴连续，同长时选 N。
+遍历只涉及同一 GEMM 的输出 tile。[遍历映射和选型规则](../../../include/ck_tile/ops/gemm/grouped_gemm_wasp_traversal.hpp)
+
+实例 7000 已集成 consumer B 的硬件 cache swizzle、16 行 LDS 微块重排和 64 行 BF16 宽写。WASP 启动时根据共同 K 选择末轮交错写回或主循环结束后写回。六组吞吐、K=8192 的完整输出校验和 LDS bank conflict 计数见 [prefill WASP 优化记录](grouped_gemm_prefill_wasp.md)。
+
 ## BF16 NT decode：三条 SmallM 流水
 
 gfx936 的 `1 <= M <= 256` decode 由 private、cooperative、stripe 三条流水覆盖。

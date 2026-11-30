@@ -5,18 +5,25 @@
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_small_m.hpp"
 
 namespace ck_tile {
-// Long-K SmallM stripe: every wave owns 32 disjoint M rows and all 256 N.
+enum class SmallMStripePolicy { Standard, DeferA, FactorBStride };
+
+// Long-K SmallM stripe: each wave owns 32 disjoint M rows and all BlockN columns.
 // A is loaded directly into MMAC registers once; B is cooperatively DMA-loaded
-// once into two LDS slots. A N64 chunk uses two B fragments alternately.
-template <int Waves, bool VirtualA, bool Transpose>
+// into two 32 KiB LDS slots. Each compute chunk reads eight B vectors per lane.
+template <int Waves, bool VirtualA, bool Transpose, int StageK = 64,
+          SmallMStripePolicy Policy = SmallMStripePolicy::Standard>
 struct GemmPipelineAgBgCrSmallMStripe
 {
-    using Helper = GemmPipelineAgBgCrSmallM<32, 64, 64>;
+    using Helper = GemmPipelineAgBgCrSmallM<32, 64, StageK>;
     using Dword4 = typename Helper::Dword4;
     using Payload = typename Helper::Payload;
     using Acc = typename Helper::Acc;
-    static constexpr int WaveM = 32, BlockN = 256, StageK = 64;
-    static constexpr int MR = 2, NR = 16, ChunkNR = 4, KR = 2;
+    static_assert(StageK == 64 || StageK == 128);
+    static constexpr int WaveM = 32, BlockN = StageK == 64 ? 256 : 128;
+    static constexpr int MR = WaveM / 16, NR = BlockN / 16, KR = StageK / 32;
+    static constexpr int ChunkNR = 8 / KR;
+    static constexpr int OutputNR = 4; // 16x64 epilogue slab per wave
+    static_assert(NR / ChunkNR == 4);
     static constexpr int StageBytes = BlockN * StageK * 2;
     static constexpr int SharedLoads = StageBytes / (Waves * 1024);
     static constexpr int Loads = SharedLoads + MR * KR;
@@ -46,7 +53,7 @@ struct GemmPipelineAgBgCrSmallMStripe
         WaitLds();
         __builtin_amdgcn_s_barrier();
     }
-    CK_TILE_DEVICE static Dword4 AResource(const void* p, int stride, int rows)
+    CK_TILE_DEVICE static Dword4 StripeResource(const void* p, int stride, int rows)
     {
         auto r = Helper::template CooperativeResource<true>(p, stride, rows);
         if constexpr(VirtualA)
@@ -80,8 +87,10 @@ struct GemmPipelineAgBgCrSmallMStripe
         });
         static_for<0, SharedLoads, 1>{}([&](auto i) {
             const int panel = i * Waves + wave;
-            const int row = (panel * 64 + lane) / 8;
-            const int col = (((panel * 64 + lane) & 7) ^ (row & 7)) * 8;
+            constexpr int vectors_per_row = StageK / 8;
+            const int vector = panel * 64 + lane;
+            const int row = vector / vectors_per_row;
+            const int col = ((vector % vectors_per_row) ^ (row % vectors_per_row)) * 8;
             uint32_t offset = nbase + row < N ? ((nbase + row) * ldb + col) * 2 : 0x80000000u;
             asm volatile("" : "+v"(offset));
             v.b[i] = offset;
@@ -89,20 +98,26 @@ struct GemmPipelineAgBgCrSmallMStripe
         });
         return v;
     }
-    template <bool Aligned>
+    template <bool Aligned, bool LoadB = true, bool LoadA = true>
     CK_TILE_DEVICE static void Fetch(DirectStage& a, Dword4 ar, Dword4 br, int K,
                                       int k, uint32_t base, const Addresses& v)
     {
-        static_for<0, SharedLoads, 1>{}([&](auto i) {
-            const uint32_t offset = Aligned || k + v.bcol[i] < uint32_t(K) ? v.b[i] : 0x80000000u;
-            Helper::LoadToLds(base + v.lds_wave + i * Waves * 1024, offset, br, k * 2);
-        });
-        static_for<0, MR, 1>{}([&](auto m) {
-            static_for<0, KR, 1>{}([&](auto q) {
-                const uint32_t offset = Aligned || k + v.acol[q] < uint32_t(K) ? v.a[m][q] : 0x80000000u;
-                a.a[m][q].words = llvm_amdgcn_raw_buffer_load_i32x4(ar, offset, k * 2, 0);
+        if constexpr(LoadB)
+        {
+            static_for<0, SharedLoads, 1>{}([&](auto i) {
+                const uint32_t offset = Aligned || k + v.bcol[i] < uint32_t(K) ? v.b[i] : 0x80000000u;
+                Helper::LoadToLds(base + v.lds_wave + i * Waves * 1024, offset, br, k * 2);
             });
-        });
+        }
+        if constexpr(LoadA)
+        {
+            static_for<0, MR, 1>{}([&](auto m) {
+                static_for<0, KR, 1>{}([&](auto q) {
+                    const uint32_t offset = Aligned || k + v.acol[q] < uint32_t(K) ? v.a[m][q] : 0x80000000u;
+                    a.a[m][q].words = llvm_amdgcn_raw_buffer_load_i32x4(ar, offset, k * 2, 0);
+                });
+            });
+        }
         __builtin_amdgcn_sched_barrier(0);
     }
     template <int Chunk>
@@ -110,7 +125,7 @@ struct GemmPipelineAgBgCrSmallMStripe
     {
         const int lane = threadIdx.x & 63;
         static_for<0, ChunkNR, 1>{}([&](auto n) {
-            const int row = Chunk * 64 + n * 16 + (lane & 15);
+            const int row = Chunk * ChunkNR * 16 + n * 16 + (lane & 15);
             static_for<0, KR, 1>{}([&](auto q) {
                 b.b[n][q].words = *reinterpret_cast<const Dword4*>(smem +
                     Helper::LdsOffset(row, (lane >> 4) + q * 4));
@@ -143,14 +158,17 @@ struct GemmPipelineAgBgCrSmallMStripe
         (void)c;
 #endif
     }
-    CK_TILE_DEVICE static void Consume(const DirectStage& a, Acc (&c)[MR][NR], const char* smem)
+    template <class Prefetch>
+    CK_TILE_DEVICE static void Consume(const DirectStage& a, Acc (&c)[MR][NR], const char* smem,
+                                       Prefetch prefetch)
     {
         BChunk b[2];
         ReadB<0>(b[0], smem);
         static_for<1, 4, 1>{}([&](auto chunk) {
             ReadB<chunk.value>(b[chunk.value % 2], smem);
-            // K64 gives eight LDS reads per N64 chunk. Complete the older
-            // eight reads, retaining the next chunk's eight outstanding reads.
+            if constexpr(chunk.value == 2)
+                prefetch();
+            // Both stage shapes issue eight LDS reads per chunk.
             __builtin_amdgcn_s_waitcnt(0xc87f);
             Compute<chunk.value - 1>(a, b[(chunk.value - 1) % 2], c);
         });
@@ -162,8 +180,10 @@ struct GemmPipelineAgBgCrSmallMStripe
                                      int M, int N, int K, int lda, int ldb, int ldc,
                                      int nbase, char* smem)
     {
-        const auto ar = AResource(a, lda, M);
-        const auto br = Helper::template CooperativeResource<true>(b, ldb, N);
+        const auto ar = StripeResource(a, lda, M);
+        const auto br = (Policy == SmallMStripePolicy::FactorBStride && ldb % 32 == 0)
+                            ? StripeResource(b, ldb, N)
+                            : Helper::template CooperativeResource<true>(b, ldb, N);
         const auto v = MakeAddresses<Aligned>(M, N, lda, ldb, nbase);
         const uint32_t base = uint32_t(reinterpret_cast<uintptr_t>(smem));
         const int stages = (K + StageK - 1) / StageK;
@@ -175,7 +195,8 @@ struct GemmPipelineAgBgCrSmallMStripe
         if(stages > 1) WaitVmem<Loads>();
         else WaitVmem<0>();
         Publish();
-        Consume(direct[0], c, smem);
+        const auto no_prefetch = [] {};
+        Consume(direct[0], c, smem, no_prefetch);
         int t = 1;
         for(; t + 2 < K / StageK; t += 2)
         {
@@ -183,9 +204,15 @@ struct GemmPipelineAgBgCrSmallMStripe
                 constexpr int current = (u.value + 1) % 2, future = u.value;
                 WaitVmem<0>();
                 Publish();
-                Fetch<true>(direct[future], ar, br, K, (t + u + 1) * StageK,
-                            base + future * StageBytes, v);
-                Consume(direct[current], c, smem + current * StageBytes);
+                // Delay next-stage A until the third LDS chunk of current B has been requested.
+                constexpr bool delay_a = Policy == SmallMStripePolicy::DeferA;
+                const int next_k = (t + u + 1) * StageK;
+                const auto dst = base + future * StageBytes;
+                Fetch<true, true, !delay_a>(direct[future], ar, br, K, next_k, dst, v);
+                Consume(direct[current], c, smem + current * StageBytes, [&] {
+                    if constexpr(delay_a)
+                        Fetch<true, false, true>(direct[future], ar, br, K, next_k, dst, v);
+                });
             });
         }
         for(; t < stages; t += 2)
@@ -200,7 +227,7 @@ struct GemmPipelineAgBgCrSmallMStripe
                     if(stage + 1 < stages)
                         Fetch<Aligned>(direct[future], ar, br, K, (stage + 1) * StageK,
                                        base + future * StageBytes, v);
-                    Consume(direct[current], c, smem + current * StageBytes);
+                    Consume(direct[current], c, smem + current * StageBytes, no_prefetch);
                 }
             });
         }
@@ -220,20 +247,20 @@ struct GemmPipelineAgBgCrSmallMStripe
             int32_t(output_span <= 0x7fffffffu ? output_span : 0), 0x00020000};
         const auto emit = [&](auto full_buffer) {
         static_for<0, MR, 1>{}([&](auto m) {
-            static_for<0, 4, 1>{}([&](auto chunk) {
+            static_for<0, NR / OutputNR, 1>{}([&](auto chunk) {
                 // Each wave reuses only its own 16x64 slab between chunks.
                 WaitLds();
-                static_for<0, ChunkNR, 1>{}([&](auto n) {
+                static_for<0, OutputNR, 1>{}([&](auto n) {
                     static_for<0, 4, 1>{}([&](auto j) {
                         const int row = Transpose ? (lane >> 4) + j * 4 : lane & 15;
                         const int col = n * 16 + (Transpose ? lane & 15 : (lane >> 4) + j * 4);
                         uint16_t value;
                         if constexpr(CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT ==
                                      CK_TILE_FLOAT_TO_BFLOAT16_STANDARD)
-                            value = Helper::FastBf16(c[m][chunk * ChunkNR + n][j.value]);
+                            value = Helper::FastBf16(c[m][chunk * OutputNR + n][j.value]);
                         else
                             value = bit_cast<uint16_t>(type_convert<bf16_t>(
-                                c[m][chunk * ChunkNR + n][j.value]));
+                                c[m][chunk * OutputNR + n][j.value]));
                         *reinterpret_cast<uint16_t*>(epi + Helper::OutputOffset(row, col)) = value;
                     });
                 });

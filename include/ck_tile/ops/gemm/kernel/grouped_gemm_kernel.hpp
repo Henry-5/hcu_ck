@@ -9,6 +9,7 @@
 #include "ck_tile/core/utility/literals.hpp"
 #include "ck_tile/core/utility/type_traits.hpp"
 #include "ck_tile/host/stream_utils.hpp"
+#include "ck_tile/ops/gemm/grouped_gemm_wasp_traversal.hpp"
 // #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_comp_v3.hpp"
 #include "ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_scheduler.hpp"
 // Forward declarations only (the enum + the pipeline and tile-parameter
@@ -63,6 +64,35 @@ struct is_grouped_gemm_wasp_pipeline<T, std::void_t<decltype(T::IsWaspPipeline)>
     : std::bool_constant<T::IsWaspPipeline>
 {
 };
+
+// The grouped and single-tile launchers share the same final-stage handoff.
+template <typename FinalStore, typename Pipeline, typename Epilogue, bool PairedStages,
+          typename A, typename B, typename C, typename Args, typename Smem>
+CK_TILE_DEVICE void run_grouped_gemm_wasp_tile(const A* a, const B* b, C* dst, const Args& args,
+                                              index_t row, index_t col, index_t num_loop, Smem* smem)
+{
+    const auto* a_tile = a + long_index_t(row) * args.stride_As[0];
+    const auto* b_tile = b + long_index_t(col) * args.stride_Bs[0];
+    typename Pipeline::AccTile acc;
+    auto compute = [&](const auto&... final_store) {
+        return Pipeline{}.run_raw_into(a_tile, args.stride_As[0], args.M - row,
+                                       b_tile, args.stride_Bs[0], args.N, col, num_loop,
+                                       acc, smem, final_store...);
+    };
+    if constexpr(!std::is_same_v<FinalStore, null_type>)
+    {
+        const FinalStore store{dst, args.stride_E, args.M, args.N, row, col, smem};
+        compute(store, std::bool_constant<PairedStages>{});
+    }
+    else
+    {
+        if constexpr(PairedStages)
+            compute(null_type{}, std::true_type{});
+        else
+            compute();
+        Epilogue::store_raw(dst, args.stride_E, args.M, args.N, row, col, acc, smem);
+    }
+}
 
 /// @brief The Grouped GEMM kernel host arguments.
 ///
@@ -911,32 +941,8 @@ struct GroupedGemmKernel
 
         const index_t num_loop = __builtin_amdgcn_readfirstlane(
             TilePartitioner::GetLoopNum(splitk_batch_offset.splitted_k));
-        const index_t row_base = block_idx_m;
-        const index_t col_base = block_idx_n;
-
-        const auto* const a_tile = a_ptr + row_base * kargs.stride_As[0];
-        const auto* const b_tile = b_ptr + col_base * kargs.stride_Bs[0];
-        using AccTile = typename GemmPipeline::AccTile;
-        AccTile acc;
-        GemmPipeline{}.run_raw_into(a_tile,
-                                    kargs.stride_As[0],
-                                    kargs.M - row_base,
-                                    b_tile,
-                                    kargs.stride_Bs[0],
-                                    kargs.N,
-                                    col_base,
-                                    num_loop,
-                                    acc,
-                                    p_smem);
-
-        EpiloguePipeline::store_raw(d_ptr,
-                                    kargs.stride_E,
-                                    kargs.M,
-                                    kargs.N,
-                                    row_base,
-                                    col_base,
-                                    acc,
-                                    p_smem);
+        run_grouped_gemm_wasp_tile<null_type, GemmPipeline, EpiloguePipeline, false>(
+            a_ptr, b_ptr, d_ptr, kargs, block_idx_m, block_idx_n, num_loop, p_smem);
     }
 
     CK_TILE_DEVICE static void
@@ -1331,11 +1337,13 @@ struct GroupedGemmKernel
     }
 };
 
-template <typename GroupedKernel>
+template <typename GroupedKernel, typename FinalStore = null_type,
+          bool PairedStages = !std::is_same_v<FinalStore, null_type>,
+          typename Pipeline = typename GroupedKernel::GemmPipeline>
 struct GroupedGemmWaspKernel
 {
     using TilePartitioner  = typename GroupedKernel::TilePartitioner;
-    using GemmPipeline     = typename GroupedKernel::GemmPipeline;
+    using GemmPipeline     = Pipeline;
     using EpiloguePipeline = typename GroupedKernel::EpiloguePipeline;
     using KernelArgs       = typename GroupedKernel::KernelArgs;
     using TransKernelArg   = typename GroupedKernel::TransKernelArg;
@@ -1348,13 +1356,21 @@ struct GroupedGemmWaspKernel
 
     CK_TILE_DEVICE void
     operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const,
-               index_t group_count) const
+               index_t group_count, GroupedGemmWaspTraversal traversal = {}) const
     {
         static_assert(is_grouped_gemm_wasp_pipeline<GemmPipeline>::value);
 
         const auto* const descs = reinterpret_cast<const TransKernelArg*>(
             cast_pointer_to_generic_address_space(gemm_desc_const));
         const index_t block_id = get_block_1d_id();
+
+        if(traversal.group_m > 0)
+        {
+            // A uniform WASP launch assigns the same number of tiles to each GEMM.
+            const index_t tiles = get_grid_size() / group_count;
+            RunTile(descs[block_id / tiles].group_karg, block_id % tiles, traversal);
+            return;
+        }
 
         // MakeKargs assigns each group a contiguous interval in the flat grid.
         index_t first_group = 0;
@@ -1377,46 +1393,91 @@ struct GroupedGemmWaspKernel
         }
 
         const auto& desc = descs[first_group];
-        const KernelArgs& kargs = desc.group_karg;
+        RunTile(desc.group_karg, block_id - desc.block_start);
+    }
 
-        index_t tile_id = block_id - desc.block_start;
+    // Uniform N-fast grid: x/y select the output tile and z selects the GEMM.
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const) const
+    {
+        const auto* descs = reinterpret_cast<const TransKernelArg*>(
+            cast_pointer_to_generic_address_space(gemm_desc_const));
+        RunAtOrigin(descs[blockIdx.z].group_karg,
+                    blockIdx.y * TilePartitioner::MPerBlock,
+                    blockIdx.x * TilePartitioner::NPerBlock);
+    }
+
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const,
+                                   GroupedGemmWaspTileRange range,
+                                   GroupedGemmWaspTraversal traversal) const
+    {
+        const auto* descs = reinterpret_cast<const TransKernelArg*>(
+            cast_pointer_to_generic_address_space(gemm_desc_const));
+        static_assert(TilePartitioner::MPerBlock == TilePartitioner::NPerBlock);
+        const auto tile = range.origin<TilePartitioner::MPerBlock>(get_block_1d_id(), traversal);
+        RunAtOrigin(descs[tile.group].group_karg, tile.row, tile.col);
+    }
+
+    CK_TILE_DEVICE static void RunTile(const KernelArgs& kargs, index_t tile_id,
+                                       GroupedGemmWaspTraversal traversal = {})
+    {
 #if defined(CK_TILE_GROUPED_GEMM_WASP_REVERSE_CTA_ORDER)
         tile_id = TilePartitioner::GridSize(kargs.M, kargs.N) - 1 - tile_id;
 #endif
-        const auto [i_m, i_n] =
-            OffsetTile1DPartitioner::GetOffsetedTileIndex(0, kargs.M, kargs.N, tile_id);
-        const index_t row_base = i_m * TilePartitioner::MPerBlock;
-        const index_t col_base = i_n * TilePartitioner::NPerBlock;
+        const auto [i_m, i_n] = [&] {
+            if(traversal.group_m > 0)
+                return traversal.tile_at(tile_id,
+                    integer_divide_ceil(kargs.M, TilePartitioner::MPerBlock),
+                    integer_divide_ceil(kargs.N, TilePartitioner::NPerBlock));
+            const auto [m, n] =
+                OffsetTile1DPartitioner::GetOffsetedTileIndex(0, kargs.M, kargs.N, tile_id);
+            return GroupedGemmWaspTraversal::Coordinate{m, n};
+        }();
+        RunAtOrigin(kargs, i_m * TilePartitioner::MPerBlock, i_n * TilePartitioner::NPerBlock);
+    }
 
-        const auto* const a_tile =
-            static_cast<const ADataType*>(kargs.as_ptr[0]) +
-            row_base * kargs.stride_As[0];
-        const auto* const b_tile =
-            static_cast<const BDataType*>(kargs.bs_ptr[0]) +
-            col_base * kargs.stride_Bs[0];
-        auto* const d_ptr = static_cast<CDataType*>(kargs.e_ptr);
-
+    CK_TILE_DEVICE static void RunAtOrigin(const KernelArgs& kargs, index_t row_base, index_t col_base)
+    {
         __shared__ char smem[GroupedKernel::GetSmemSize()];
-        using AccTile = typename GemmPipeline::AccTile;
-        AccTile acc;
-        GemmPipeline{}.run_raw_into(a_tile,
-                                    kargs.stride_As[0],
-                                    kargs.M - row_base,
-                                    b_tile,
-                                    kargs.stride_Bs[0],
-                                    kargs.N,
-                                    col_base,
-                                    TilePartitioner::GetLoopNum(kargs.K),
-                                    acc,
-                                    smem);
-        EpiloguePipeline::store_raw(d_ptr,
-                                    kargs.stride_E,
-                                    kargs.M,
-                                    kargs.N,
-                                    row_base,
-                                    col_base,
-                                    acc,
-                                    smem);
+        run_grouped_gemm_wasp_tile<FinalStore, GemmPipeline, EpiloguePipeline, PairedStages>(
+            static_cast<const ADataType*>(kargs.as_ptr[0]),
+            static_cast<const BDataType*>(kargs.bs_ptr[0]),
+            static_cast<CDataType*>(kargs.e_ptr),
+            kargs, row_base, col_base, TilePartitioner::GetLoopNum(kargs.K), smem);
+    }
+};
+
+template <typename GroupedKernel, typename FinalStore = null_type,
+          bool PairedStages = !std::is_same_v<FinalStore, null_type>>
+struct GroupedGemmWaspPersistentKernel
+{
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const,
+                                   index_t group_count, GroupedGemmWaspTraversal traversal = {}) const
+    {
+        using Wasp            = GroupedGemmWaspKernel<GroupedKernel, FinalStore, PairedStages>;
+        using TilePartitioner = typename Wasp::TilePartitioner;
+        const auto* descs = reinterpret_cast<const typename Wasp::TransKernelArg*>(
+            cast_pointer_to_generic_address_space(gemm_desc_const));
+        const index_t grid_stride = get_grid_size();
+        long_index_t tile = get_block_1d_id();
+        bool first_tile = true;
+        for(index_t group = 0; group < group_count; ++group)
+        {
+            const auto& kargs = descs[group].group_karg;
+            const index_t tiles = TilePartitioner::GridSize(kargs.M, kargs.N);
+            for(; tile < tiles; tile += grid_stride)
+            {
+                if(!first_tile)
+                {
+                    // All waves must finish the preceding tile's use of shared LDS.
+                    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+                    __syncthreads();
+                }
+                Wasp::RunTile(kargs, static_cast<index_t>(tile), traversal);
+                first_tile = false;
+            }
+            // Express the next global tile ID relative to the next group's first tile.
+            tile -= tiles;
+        }
     }
 };
 

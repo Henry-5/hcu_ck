@@ -324,6 +324,12 @@ if(GPU_TARGETS MATCHES "gfx936" AND NOT HCU_GROUPED_GEMM_RDC_BUILD)
     set_target_properties(ck_tile_hcu_grouped_gemm_small_m_bf16
         PROPERTIES POSITION_INDEPENDENT_CODE ON)
     ck_tile_hcu_grouped_gemm_apply_small_m_codegen(ck_tile_hcu_grouped_gemm_small_m_bf16)
+    add_library(ck_tile_hcu_grouped_gemm_prefill_wasp STATIC EXCLUDE_FROM_ALL
+        instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp
+        instances/grouped_gemm_prefill_uniform256_bf16_nt_device_args.cpp)
+    target_include_directories(ck_tile_hcu_grouped_gemm_prefill_wasp PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    set_target_properties(ck_tile_hcu_grouped_gemm_prefill_wasp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(ck_tile_hcu_grouped_gemm_prefill_wasp)
 endif()
 
 # Compile the exact CK-owned provider manifest as its own archive. Consumers
@@ -457,6 +463,10 @@ if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     target_compile_definitions(ck_tile_hcu_grouped_gemm
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
 endif()
+if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_link_libraries(ck_tile_hcu_grouped_gemm PUBLIC ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+endif()
 if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
     # Pair the dispatch (grouped_gemm_device_args.cpp) and the selector route
     # with the entries this archive actually provides: an arch build without
@@ -582,6 +592,13 @@ add_test(NAME tile_example_grouped_gemm_selector_test
 set_tests_properties(tile_example_grouped_gemm_selector_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;selector")
 
+add_executable(tile_example_grouped_gemm_wasp_traversal_test EXCLUDE_FROM_ALL
+    grouped_gemm_wasp_traversal_test.cpp)
+add_test(NAME tile_example_grouped_gemm_wasp_traversal_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_wasp_traversal_test>)
+set_tests_properties(tile_example_grouped_gemm_wasp_traversal_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;wasp")
+
 if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     add_executable(tile_example_grouped_gemm_small_m_test EXCLUDE_FROM_ALL
         grouped_gemm_small_m_test.cpp)
@@ -640,6 +657,10 @@ add_custom_target(tile_example_grouped_gemm_device_args_c_header_smoke
 
 add_executable(tile_example_grouped_gemm_device_args_query_test EXCLUDE_FROM_ALL
     grouped_gemm_device_args_query_test.cpp)
+if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+endif()
 ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
 target_link_libraries(tile_example_grouped_gemm_device_args_query_test
@@ -708,6 +729,21 @@ if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_small_m_smoke
         PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;device_args;example;smoke"
                    PASS_REGULAR_EXPRESSION "small_m.selected")
+endif()
+
+# The final M tile exercises masked writeback. K=192 has an odd stage count;
+# K=8192 also exceeds the native SRD stride field for packed BF16.
+if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
+    foreach(wasp_k IN ITEMS 128 192 512 8192)
+        set(wasp_test tile_example_grouped_gemm_wasp_tail_k${wasp_k})
+        add_test(NAME ${wasp_test}
+            COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                    --m=2051 --n=256 --k=${wasp_k} --groups=2
+                    --dtype=bf16 --layout=NT --backend=ck
+                    --time=0 --correctness-repeats=1)
+        set_tests_properties(${wasp_test} PROPERTIES
+            LABELS "hcu;ck_tile;grouped_gemm;wasp;device_args;smoke")
+    endforeach()
 endif()
 
 # 通用 ragged frontend smoke：不包含任何 consumer workload 名称。NT/NN 将
