@@ -420,6 +420,12 @@ int write_selection(const ck_tile::GroupedGemmProblem& problem,
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1;
 }
 
+bool requires_default_num_cu(InstanceId id)
+{
+    return id == InstanceId::gfx936_bf16_nt_small_m ||
+           id == InstanceId::gfx936_bf16_nt_prefill_wasp ||
+           id == InstanceId::gfx936_bf16_nt_prefill_uniform256;
+}
 
 int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                                 ck_tile::GroupedGemmInstanceId instance_id,
@@ -658,13 +664,18 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
         architecture_mask = ArchGfx936;
         data_type_mask     = DTypeBf16;
         layout_mask        = LayoutNn;
+        contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1;
         break;
     case ck_tile::GroupedGemmInstanceId::v8_bf16_tn:
         architecture_mask = ArchGfx936;
         data_type_mask     = DTypeBf16;
         layout_mask        = LayoutTn;
+        contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1 |
+                         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_A_TAIL_PAD_256_V1;
         break;
     }
+    if(requires_default_num_cu(id))
+        contract_flags |= CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_DEFAULT_NUM_CU_ONLY_V1;
 }
 
 } // namespace
@@ -717,13 +728,21 @@ extern "C" int ck_tile_hcu_grouped_gemm_run_device_args_v1(
         {
             return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1;
         }
+        if(launch->num_cu != 0 && requires_default_num_cu(selected.instance_id))
+            return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
         if(output != nullptr)
         {
             status = write_selection(problem, selected, output);
             if(status != 0)
                 return status;
         }
-        return dispatch_registry_candidate(problem, selected.instance_id, *launch);
+        status = dispatch_registry_candidate(problem, selected.instance_id, *launch);
+        // Some providers return hipError_t; the C ABI uses negative status codes.
+        if(status == hipErrorInvalidValue)
+            return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INVALID_ARGUMENT_V1;
+        if(status == hipErrorNotSupported)
+            return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+        return status > 0 ? CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INTERNAL_ERROR_V1 : status;
     }
     catch(...)
     {

@@ -110,14 +110,17 @@ inline std::uint64_t block_id_range(const ck_tile::GroupedGemmProblem& problem,
                                     std::uint32_t num_cu)
 {
     const std::int64_t groups    = problem.group_count > 0 ? problem.group_count : 1;
-    const std::int64_t n_tiles   = (problem.n.extent + 255) / 256;
+    const std::int64_t n_tiles   = 1 + (problem.n.extent - 1) / 256;
     const bool device_m =
         problem.m.kind == ck_tile::GroupedGemmDimensionKind::device_lengths_with_capacity;
-    const std::int64_t m_tiles = device_m ? (problem.m.extent + 255) / 256 + groups
-                                          : (problem.m.extent + 255) / 256 * groups;
-    const std::uint64_t tiles  = static_cast<std::uint64_t>(m_tiles * n_tiles);
-    const std::uint64_t slots  = num_cu > 0 ? num_cu : 1;
-    return (tiles + slots - 1) / slots * slots;
+    const std::int64_t m_tiles = 1 + (problem.m.extent - 1) / 256;
+    const auto row_tiles       = device_m ? m_tiles + groups : m_tiles * groups;
+    if(row_tiles > INT32_MAX / n_tiles)
+        return 0; // GemmTransKernelArg block ranges and the block index are signed 32-bit.
+    const std::uint64_t tiles = static_cast<std::uint64_t>(row_tiles * n_tiles);
+    const std::uint64_t slots = num_cu > 0 ? num_cu : 1;
+    const auto grid           = (tiles + slots - 1) / slots * slots;
+    return grid <= INT32_MAX ? grid : 0;
 }
 
 template <typename Config,

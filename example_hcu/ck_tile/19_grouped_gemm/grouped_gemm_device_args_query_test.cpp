@@ -220,30 +220,36 @@ int main()
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
-         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1},
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
-         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1},
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1 |
+             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_A_TAIL_PAD_256_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
-         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1},
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1 |
+             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_DEFAULT_NUM_CU_ONLY_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_WASP_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_WASP_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
-         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1 |
+             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_DEFAULT_NUM_CU_ONLY_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_PREFILL_UNIFORM256_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_PREFILL_UNIFORM_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
-         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1},
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1 |
+             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_DEFAULT_NUM_CU_ONLY_V1},
     }};
     std::set<std::string> names;
     bool passed = true;
@@ -270,6 +276,23 @@ int main()
     passed = passed && names.size() == expected.size() &&
              ck_tile_hcu_grouped_gemm_instance_name_v1(999999) == nullptr;
 
+    int original_device = 0;
+    int device_count = 0;
+    if(hipGetDevice(&original_device) != hipSuccess || hipGetDeviceCount(&device_count) != hipSuccess)
+        return 1;
+    if(device_count > 1)
+    {
+        for(int device : {(original_device + 1) % device_count, original_device})
+        {
+            hipDeviceProp_t properties{};
+            if(hipSetDevice(device) != hipSuccess ||
+               hipGetDeviceProperties(&properties, device) != hipSuccess)
+                return 1;
+            const std::string arch = properties.gcnArchName;
+            passed &= ck_tile::hcu_device_ctx::get_instance().device() == device &&
+                      ck_tile::get_device_name() == arch.substr(0, arch.find(':'));
+        }
+    }
     const auto target = ck_tile::get_hcu_target_enum();
     if(target == ck_tile::hcu_target_enum::gfx936)
     {

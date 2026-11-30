@@ -1,4 +1,5 @@
 # CK-owned HIP provider source manifest. Paths are relative to this directory.
+# Specialized gfx936 BF16 NT sources, macros and flags: grouped_gemm_gfx936_bf16_nt_providers.cmake
 providers/grouped_gemm_registry_fp16.cu
 providers/grouped_gemm_registry_bf16.cu
 providers/grouped_gemm_bw_fp16.cu

@@ -110,8 +110,30 @@ typedef enum ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0,
     // Requires PROBLEM_SMALL_M_INPUTS_COMPATIBLE and its descriptor guarantees.
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1 = 1u << 1,
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1 = 1u << 2
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_PREFILL_WASP_INPUTS_V1 = 1u << 2,
+    // Fill each descriptor's [block_start, block_end) from the exclusive prefix
+    // sum of ck_tile_hcu_grouped_gemm_group_blocks_v1 over the actual groups.
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1 = 1u << 3,
+    // For partial M tiles, A needs 256 readable BF16 elements after its panel.
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_A_TAIL_PAD_256_V1 = 1u << 4,
+    // This exact-grid instance accepts only the default launch.num_cu (zero).
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_DEFAULT_NUM_CU_ONLY_V1 = 1u << 5
 } ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1;
+
+// Counts fit int64_t for signed 32-bit descriptor dimensions. The prefix sum
+// placed in GemmTransKernelArg must fit its signed 32-bit block indices.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+static inline int64_t ck_tile_hcu_grouped_gemm_group_blocks_v1(
+    uint32_t contract_flags, int32_t m, int32_t n)
+{
+    if(!(contract_flags & CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1) ||
+       m <= 0 || n <= 0)
+        return 0;
+    const int64_t row_blocks = 1 + (m - 1) / 256;
+    return row_blocks * (1 + (n - 1) / 256);
+}
 
 typedef enum ck_tile_hcu_grouped_gemm_dimension_kind_v1
 {

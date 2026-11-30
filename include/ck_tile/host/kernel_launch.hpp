@@ -101,7 +101,7 @@ CK_TILE_HOST float launch_kernel(const stream_config& s, Callables... callables)
 {
     // clang-format off
     if(!s.time_kernel_) {
-        (callables(s),...); HIP_CHECK_ERROR(hipGetLastError());
+        ([&] { callables(s); HIP_CHECK_ERROR(hipGetLastError()); }(), ...);
         return 0;
     }
     if(s.is_gpu_timer_) {

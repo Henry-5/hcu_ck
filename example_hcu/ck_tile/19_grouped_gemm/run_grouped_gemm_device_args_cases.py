@@ -42,7 +42,7 @@ BLAS 路径
 CSV 字段
 ========
 
-必需字段为 ``case_id,dtype,layout,m,n,k,group_lengths,variable_capacity``。
+等长组可直接使用 ``case_id,dtype,layout,m,n,k,groups`` 七列。
 ``groups`` 用于等长组；``group_lengths`` 用分号分隔，例如 ``65;0;127;129``，此时
 ``variable_capacity`` 指输入/输出分组维度的总可用容量。``allow_empty_groups=1`` 允许
 长度为 0 的组。其余可选字段包括 ``backend,blas_streams,warmup,samples,``
@@ -61,7 +61,7 @@ CSV 字段
 6. 输出 ``runner.log``（完整命令/日志）、``results.jsonl``（逐用例原始结构化证据）
    和 ``results.csv``（便于聚合比较）；任一用例失败时脚本最终返回非零。
 
-完整 CSV 有 615 行：3 个通用教学/冒烟用例，加上从 Primus PRD 参数矩阵转换出的
+示例 CSV 包含默认 BF16 NT 实例、通用教学/冒烟用例，以及从 Primus PRD 参数矩阵转换出的
 612 个通用参数行。CK CSV 不携带 P0/Stage3、FC1/FC2、layer 等 consumer 语义。
 """
 
@@ -86,8 +86,6 @@ REQUIRED_COLUMNS = (
     "m",
     "n",
     "k",
-    "group_lengths",
-    "variable_capacity",
 )
 
 
@@ -128,7 +126,7 @@ def positive(row: dict[str, str], name: str, default: int) -> int:
 
 def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
     # CSV 内使用分号避免和列分隔符冲突；传给 benchmark 时恢复为逗号列表。
-    lengths = [item for item in row["group_lengths"].split(";") if item != ""]
+    lengths = [item for item in (row.get("group_lengths") or "").split(";") if item != ""]
     command = [
         str(args.binary),
         f"--m={positive(row, 'm', 0)}",
@@ -149,7 +147,7 @@ def build_command(args: argparse.Namespace, row: dict[str, str]) -> list[str]:
         command.extend(
             (
                 f"--group-lengths={','.join(lengths)}",
-                f"--variable-capacity={positive(row, 'variable_capacity', 0)}",
+                f"--variable-capacity={int(row.get('variable_capacity') or 0)}",
                 f"--allow-empty-groups={int(row.get('allow_empty_groups', '0') or '0')}",
             )
         )
@@ -205,6 +203,8 @@ def main() -> int:
         missing = [name for name in REQUIRED_COLUMNS if name not in (reader.fieldnames or ())]
         if missing:
             parser.error(f"missing CSV columns: {','.join(missing)}")
+        if not {"groups", "group_lengths"}.intersection(reader.fieldnames or ()):
+            parser.error("CSV needs groups or group_lengths")
         rows = [
             row
             for row in reader

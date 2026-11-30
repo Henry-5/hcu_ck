@@ -112,6 +112,13 @@ void test(int M, int N, int K, bool aligned_output, const char* path)
                 CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_INSTANCE_MISMATCH_V1,
             "A mismatched expected_instance_id must reject the launch");
 
+    launch.expected_instance_id = SmallM;
+    launch.num_cu = 1;
+    require(ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &launch, nullptr) ==
+                CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1,
+            "A fixed-grid SmallM launch must reject a CU limit before writing output");
+    launch.num_cu = 0;
+
     // Both opt-out routes must select the legacy fallback, and an expectation
     // of SmallM must stop before that fallback accesses these zero block ranges.
     for(bool disable : {false, true})

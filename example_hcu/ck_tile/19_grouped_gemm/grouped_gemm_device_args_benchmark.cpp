@@ -644,7 +644,7 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                   int n,
                                   int common_k,
                                   int layout,
-                                  bool transposed_output_view)
+                                  std::uint32_t contract_flags)
 {
     const int group = blockIdx.x * blockDim.x + threadIdx.x;
     if(group >= group_count)
@@ -665,7 +665,23 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                      : static_cast<std::size_t>(offset) * n;
     auto& karg = args[group].group_karg;
 
-    if(transposed_output_view)
+    args[group].block_start = 0;
+    args[group].block_end   = 0;
+    if(contract_flags & CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_BLOCK_RANGES_V1)
+    {
+        // At most 16 groups for the candidates that request these ranges.
+        std::int64_t start = 0;
+        for(int i = 0; i < group; ++i)
+        {
+            const int rows = variable_k ? common_m : static_cast<int>(group_lengths[i]);
+            start += ck_tile_hcu_grouped_gemm_group_blocks_v1(contract_flags, rows, n);
+        }
+        args[group].block_start = static_cast<int>(start);
+        args[group].block_end   = static_cast<int>(
+            start + ck_tile_hcu_grouped_gemm_group_blocks_v1(contract_flags, m, n));
+    }
+
+    if(contract_flags & CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1)
     {
         const_cast<std::array<const void*, 1>&>(karg.as_ptr)[0] = b + b_offset;
         const_cast<std::array<const void*, 1>&>(karg.bs_ptr)[0] = a + a_offset;
@@ -1343,31 +1359,6 @@ int run(const Options& options)
     const GroupPlan plan         = make_group_plan(options);
     const T output_sentinel      = ck_tile::type_convert<T>(-7.0f);
 
-    std::vector<T> host_a;
-    std::vector<T> host_b;
-    initialize_inputs(options, plan, host_a, host_b);
-    std::vector<T> host_ck(plan.c_elements, output_sentinel);
-    std::vector<T> host_blas(plan.c_elements, output_sentinel);
-    const std::vector<T> initial_output(plan.c_elements, output_sentinel);
-
-    ck_tile::DeviceMem device_a(plan.a_elements * sizeof(T));
-    ck_tile::DeviceMem device_b(plan.b_elements * sizeof(T));
-    ck_tile::DeviceMem device_ck(plan.c_elements * sizeof(T));
-    ck_tile::DeviceMem device_blas(plan.c_elements * sizeof(T));
-    ck_tile::DeviceMem device_args(static_cast<std::size_t>(options.group_count) *
-                                   sizeof(ck_tile::GemmTransKernelArg));
-    ck_tile::DeviceMem device_group_lengths(static_cast<std::size_t>(options.group_count) *
-                                            sizeof(std::int64_t));
-    ck_tile::DeviceMem device_group_offsets(static_cast<std::size_t>(options.group_count) *
-                                            sizeof(std::int64_t));
-    device_a.ToDevice(host_a.data());
-    device_b.ToDevice(host_b.data());
-    device_ck.ToDevice(initial_output.data());
-    device_blas.ToDevice(initial_output.data());
-    device_group_lengths.ToDevice(plan.lengths.data());
-    device_group_offsets.ToDevice(plan.offsets.data());
-    hipStream_t stream = nullptr;
-
     // 关键流程 1：把用户参数转换成 consumer-independent Problem。架构不由调用者
     // 传入，而是在 CK C ABI 内通过 get_hcu_target_enum() 检测。
     ck_tile_hcu_grouped_gemm_problem_v1 problem{};
@@ -1439,9 +1430,32 @@ int run(const Options& options)
     if(query_status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
         throw std::runtime_error("CK candidate query failed, status=" +
                                  std::to_string(query_status));
-    const bool transposed_output_view =
-        (candidate.contract_flags &
-         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1) != 0;
+    std::vector<T> host_a;
+    std::vector<T> host_b;
+    initialize_inputs(options, plan, host_a, host_b);
+    if(candidate.contract_flags & CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_A_TAIL_PAD_256_V1)
+        host_a.resize(host_a.size() + 256);
+    std::vector<T> host_ck(plan.c_elements, output_sentinel);
+    std::vector<T> host_blas(plan.c_elements, output_sentinel);
+    const std::vector<T> initial_output(plan.c_elements, output_sentinel);
+
+    ck_tile::DeviceMem device_a(host_a.size() * sizeof(T));
+    ck_tile::DeviceMem device_b(plan.b_elements * sizeof(T));
+    ck_tile::DeviceMem device_ck(plan.c_elements * sizeof(T));
+    ck_tile::DeviceMem device_blas(plan.c_elements * sizeof(T));
+    ck_tile::DeviceMem device_args(static_cast<std::size_t>(options.group_count) *
+                                   sizeof(ck_tile::GemmTransKernelArg));
+    ck_tile::DeviceMem device_group_lengths(static_cast<std::size_t>(options.group_count) *
+                                            sizeof(std::int64_t));
+    ck_tile::DeviceMem device_group_offsets(static_cast<std::size_t>(options.group_count) *
+                                            sizeof(std::int64_t));
+    device_a.ToDevice(host_a.data());
+    device_b.ToDevice(host_b.data());
+    device_ck.ToDevice(initial_output.data());
+    device_blas.ToDevice(initial_output.data());
+    device_group_lengths.ToDevice(plan.lengths.data());
+    device_group_offsets.ToDevice(plan.offsets.data());
+    hipStream_t stream = nullptr;
 
     auto build_args = [&] {
         constexpr int threads = 256;
@@ -1458,7 +1472,7 @@ int run(const Options& options)
             options.n,
             options.k,
             problem.layout,
-            transposed_output_view);
+            candidate.contract_flags);
         hip_check(hipGetLastError(), "build_device_args launch");
     };
 

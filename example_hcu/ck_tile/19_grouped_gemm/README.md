@@ -4,6 +4,36 @@
 `DeviceGroupedGemm_*` library/factory 路径不同，也和
 `example_hcu/ck_tile/17_fused_moe` 下的 MoE 专用 group GEMM 不同。
 
+## Device-args v1 的调用和交付
+
+调用方填写问题摘要，执行 `select → query → 构造 GPU 描述符 → run`。将选中的
+`instance_id` 传入 `launch.expected_instance_id`，将调用方的 stream 传入
+`launch.stream`。GPU 描述符、输入和输出由调用方持有到这条 stream 上的工作完成；
+相同问题再次提交时可复用描述符。SmallM、WASP 和 Uniform256 的额外 workspace 均为 0 字节。
+`query` 返回 `DEFAULT_NUM_CU_ONLY` 时应传 `num_cu=0`。传入非零值会在提交
+kernel 前返回 `UNSUPPORTED`。旧的 persistent 实例仍可用非零 `num_cu` 限制 grid；可选 V7/V8
+沿用将 grid 向上对齐到该数量的行为。检查 v1 的返回码即可判断启动是否成功，异步执行结果
+按调用方原有的 stream 同步方式检查。[公开接口](../../../include/ck_tile/ops/gemm/grouped_gemm_device_args.h)
+
+调用方根据 `contract_flags` 构造描述符。带 `C_TRANSPOSED_VIEW` 的实例使用转置
+输出视图。带 `BLOCK_RANGES` 的实例对每组实际 M/N 调用
+`ck_tile_hcu_grouped_gemm_group_blocks_v1`，将组间前缀和写入描述符的
+`[block_start, block_end)`。带 `A_TAIL_PAD_256` 的实例允许在 A 的最后一个
+不完整 M 分块后读入 padding，调用方应保证面板末尾有 256 个可读 BF16 元素。
+统一 benchmark 示范了这些参数的构造，等长和 ragged 用例都经默认 selector。
+等长组批测的 CSV 可使用 `case_id,dtype,layout,m,n,k,groups` 七列。示例表中的
+`packed_bf16_nt_decode`、`packed_bf16_nt_prefill` 和 `packed_bf16_nt_uniform256`
+可通过 runner 的 `--case-ids` 单独运行。
+[统一 benchmark](grouped_gemm_device_args_benchmark.cpp) · [CSV runner](run_grouped_gemm_device_args_cases.py)
+
+下游使用 CMake 时链接 `ck_tile_hcu_grouped_gemm`，该 target 会传递所需的
+provider 库。独立构建时，先编译通用清单中的源文件。gfx936 non-RDC 构建还应
+引入专用 CMake 清单，其中给出三个源文件、两项适配层宏和完整的 HIP 编译选项。
+分别用 `HCU_GROUPED_GEMM_BF16_NT_CODEGEN` 编译 `HCU_GROUPED_GEMM_SMALL_M_SOURCES` 和
+`HCU_GROUPED_GEMM_PREFILL_SOURCES` 对应的目标，并在已链接相应目标时将对应的 `*_DEFINITION`
+应用到 `grouped_gemm_device_args.cpp`。其他构建可沿用通用 provider。
+[通用源文件](grouped_gemm_device_args_provider_sources.txt) · [gfx936 BF16 NT 源文件、宏和选项](grouped_gemm_gfx936_bf16_nt_providers.cmake)
+
 ## BF16 NT prefill 的 WASP tile 遍历
 
 gfx936 的 producer-A WASP 使用 256×256 输出 tile。对满足 packed 描述符约定的
@@ -252,20 +282,18 @@ Primus-Turbo 这类高频调用方也可以在 GPU 上直接生成
 Primus-Turbo 中可参考
 `csrc/kernels/grouped_gemm/ck/ck_grouped_gemm_kernel_template.h` 的
 `CKQuantGroupedGemmRunner` 和
-`csrc/kernels/grouped_gemm/ck_grouped_gemm.cu` 的 quant args setup。CK 侧只提供
-kernel、descriptor 和 launch building blocks；dtype/layout/tile dispatch、
-workspace 缓存及框架注册仍由第三方负责。
+`csrc/kernels/grouped_gemm/ck_grouped_gemm.cu` 的 quant args setup。该示例展示直接使用 C++ kernel 的方式。
 
 gfx938 编译时，第三方 target 除指定 `--offload-arch=gfx938` 外，还需要在
 host 编译阶段定义 `CK_TILE_HCU_QUANT_GEMM_GFX938=1`；本目录 CMake 已自动处理。
 gfx946 对应宏为 `CK_TILE_HCU_QUANT_GEMM_GFX946=1`，目前只是代码预留，尚未在
 当前 nmz-2 工具链上编译验证。
 
-当前没有为 quant grouped GEMM 新增稳定 C ABI。下面的
-`ck_tile_hcu_grouped_gemm_run` 只覆盖非量化 FP16/BF16 grouped GEMM，不能用它
-调用 tensorwise、rowwise 或 blockwise quant kernel。需要纯 C/PyTorch ABI 的
-第三方应在自己的扩展层封装上述 runner，或者后续在 CK 中单独设计并验证 quant
-C ABI。
+使用量化 device-args v1 时，通过 `ck_tile_hcu_quant_grouped_gemm_select_device_args_v1`
+和 `query_instance_v1` 获取实例和参数格式，按 `device_args_size_v1` 返回的字节数
+构造每组描述符，再调用 `run_device_args_v1`。独立的量化入口描述输入类型、scale
+模式和 stride。当前公开输入类型包括 FP8 E4M3/E5M2；4-bit 打包需要另行扩展。
+[量化公开头文件](../../../include/ck_tile/ops/gemm_quant/grouped_gemm_quant_device_args.h)
 
 ## 现有 C ABI（框架入口）
 
@@ -277,7 +305,7 @@ C ABI。
 
 `grouped_gemm.hpp` 保留 dtype 枚举、descriptor、workspace 与 run 声明；
 `CK_GROUPED_GEMM_ABI_DEFINED` guard 用于和 aiter 的纯 C ABI 声明共存。
-本次不新增另一个 C ABI 接口头文件。
+使用 GPU 描述符的调用方使用上面的 device-args v1。
 
 FP16/BF16 实现可通过以下 target 构建为位置无关的静态库：
 

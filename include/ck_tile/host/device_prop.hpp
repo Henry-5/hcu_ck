@@ -8,6 +8,7 @@
 #include "ck_tile/host/hip_check_error.hpp"
 
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <stdexcept>
@@ -28,9 +29,8 @@ enum struct hcu_target_enum
 struct hcu_device_ctx
 {
     private:
-    hcu_device_ctx()
+    explicit hcu_device_ctx(int device) : device_(device)
     {
-        HIP_CHECK_ERROR(hipGetDevice(&device_));
         HIP_CHECK_ERROR(hipGetDeviceProperties(&props_, device_));
     }
 
@@ -43,15 +43,27 @@ struct hcu_device_ctx
 
     static const hcu_device_ctx& get_instance()
     {
-        static hcu_device_ctx ctx;
-
-        return ctx;
+        int device;
+        HIP_CHECK_ERROR(hipGetDevice(&device));
+        static thread_local const hcu_device_ctx* last = nullptr;
+        if(last == nullptr || last->device() != device)
+        {
+            // Keep references stable across device switches and host threads.
+            static std::mutex mutex;
+            static std::map<int, hcu_device_ctx> contexts;
+            const std::lock_guard<std::mutex> lock(mutex);
+            auto it = contexts.find(device);
+            if(it == contexts.end())
+                it = contexts.emplace(device, hcu_device_ctx(device)).first;
+            last = &it->second;
+        }
+        return *last;
     }
 };
 
 CK_TILE_HOST std::string get_device_name()
 {
-    static const auto& ctx = hcu_device_ctx::get_instance();
+    const auto& ctx = hcu_device_ctx::get_instance();
 
     const std::string raw_name(ctx.device_prop().gcnArchName);
 
@@ -81,7 +93,7 @@ CK_TILE_HOST hcu_target_enum get_hcu_target_enum()
 
 CK_TILE_HOST auto get_max_shared_mem_per_block()
 {
-    static const auto& ctx = hcu_device_ctx::get_instance();
+    const auto& ctx = hcu_device_ctx::get_instance();
 
     return ctx.device_prop().sharedMemPerBlock;
 }
@@ -100,7 +112,7 @@ CK_TILE_HOST auto get_hcu_lds_capacity()
 
 CK_TILE_HOST auto get_num_cu()
 {
-    static const auto& ctx = hcu_device_ctx::get_instance();
+    const auto& ctx = hcu_device_ctx::get_instance();
 
     return ctx.device_prop().multiProcessorCount;
 }

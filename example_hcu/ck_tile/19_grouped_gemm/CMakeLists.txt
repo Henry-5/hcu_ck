@@ -302,34 +302,22 @@ function(ck_tile_hcu_grouped_gemm_apply_codegen target_name)
     endif()
 endfunction()
 
-# Preserve the code-generation options used to validate the three decode
-# pipelines. Keep this provider separate from the generic source manifest so
-# external consumers cannot silently compile it with different options.
-function(ck_tile_hcu_grouped_gemm_apply_small_m_codegen target_name)
-    target_compile_options(${target_name} PRIVATE
-        "SHELL: -mllvm -support-768-vgprs=true"
-        "-fno-offload-uniform-block"
-        "SHELL: -mllvm --lsr-drop-solution=1"
-        "SHELL: -mllvm -enable-post-misched=0"
-        "SHELL: -mllvm -disable-machine-sink"
-        "SHELL: -mllvm -disable-code-sink"
-        "-fno-gpu-rdc")
-endfunction()
-
 if(GPU_TARGETS MATCHES "gfx936" AND NOT HCU_GROUPED_GEMM_RDC_BUILD)
+    include(grouped_gemm_gfx936_bf16_nt_providers.cmake)
     add_library(ck_tile_hcu_grouped_gemm_small_m_bf16 STATIC EXCLUDE_FROM_ALL
-        instances/grouped_gemm_small_m_bf16_nt_device_args.cpp)
+        ${HCU_GROUPED_GEMM_SMALL_M_SOURCES})
     target_include_directories(ck_tile_hcu_grouped_gemm_small_m_bf16
         PRIVATE ${CMAKE_CURRENT_LIST_DIR})
     set_target_properties(ck_tile_hcu_grouped_gemm_small_m_bf16
         PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_compile_options(ck_tile_hcu_grouped_gemm_small_m_bf16 PRIVATE
+        ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
     add_library(ck_tile_hcu_grouped_gemm_prefill_wasp STATIC EXCLUDE_FROM_ALL
-        instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp
-        instances/grouped_gemm_prefill_uniform256_bf16_nt_device_args.cpp)
+        ${HCU_GROUPED_GEMM_PREFILL_SOURCES})
     target_include_directories(ck_tile_hcu_grouped_gemm_prefill_wasp PRIVATE ${CMAKE_CURRENT_LIST_DIR})
     set_target_properties(ck_tile_hcu_grouped_gemm_prefill_wasp PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(ck_tile_hcu_grouped_gemm_prefill_wasp)
+    target_compile_options(ck_tile_hcu_grouped_gemm_prefill_wasp PRIVATE
+        ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
 endif()
 
 # Compile the exact CK-owned provider manifest as its own archive. Consumers
@@ -461,11 +449,11 @@ if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     target_link_libraries(ck_tile_hcu_grouped_gemm
         PUBLIC ck_tile_hcu_grouped_gemm_small_m_bf16)
     target_compile_definitions(ck_tile_hcu_grouped_gemm
-        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+        PRIVATE ${HCU_GROUPED_GEMM_SMALL_M_DEFINITION})
 endif()
 if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
     target_link_libraries(ck_tile_hcu_grouped_gemm PUBLIC ck_tile_hcu_grouped_gemm_prefill_wasp)
-    target_compile_definitions(ck_tile_hcu_grouped_gemm PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
 endif()
 if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
     # Pair the dispatch (grouped_gemm_device_args.cpp) and the selector route
@@ -602,7 +590,7 @@ set_tests_properties(tile_example_grouped_gemm_wasp_traversal_test
 if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     add_executable(tile_example_grouped_gemm_small_m_test EXCLUDE_FROM_ALL
         grouped_gemm_small_m_test.cpp)
-    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(tile_example_grouped_gemm_small_m_test)
+    target_compile_options(tile_example_grouped_gemm_small_m_test PRIVATE ${HCU_GROUPED_GEMM_BF16_NT_CODEGEN})
     add_test(NAME tile_example_grouped_gemm_small_m_test
         COMMAND $<TARGET_FILE:tile_example_grouped_gemm_small_m_test>)
     set_tests_properties(tile_example_grouped_gemm_small_m_test
@@ -627,8 +615,12 @@ add_test(NAME tile_example_grouped_gemm_quant_selector_test
 set_tests_properties(tile_example_grouped_gemm_quant_selector_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;quant;selector")
 
+# aicc injects linker arguments even for compile-only C commands.
+if(CMAKE_C_COMPILER MATCHES "/aicc$")
+    set(HCU_GROUPED_GEMM_C_HEADER_FLAGS -Wno-unused-command-line-argument)
+endif()
 add_custom_target(tile_example_grouped_gemm_quant_device_args_c_header_smoke
-    COMMAND ${CMAKE_C_COMPILER}
+    COMMAND ${CMAKE_C_COMPILER} ${HCU_GROUPED_GEMM_C_HEADER_FLAGS}
             -std=c11
             -Wall
             -Wextra
@@ -644,7 +636,7 @@ add_custom_target(tile_example_grouped_gemm_quant_device_args_c_header_smoke
 # Compile the installed device-args header as strict C11, independently of
 # every C++ implementation header and the directory-level HIP compile flags.
 add_custom_target(tile_example_grouped_gemm_device_args_c_header_smoke
-    COMMAND ${CMAKE_C_COMPILER}
+    COMMAND ${CMAKE_C_COMPILER} ${HCU_GROUPED_GEMM_C_HEADER_FLAGS}
             -std=c11
             -Wall
             -Wextra
@@ -659,7 +651,7 @@ add_executable(tile_example_grouped_gemm_device_args_query_test EXCLUDE_FROM_ALL
     grouped_gemm_device_args_query_test.cpp)
 if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
-        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)
+        PRIVATE ${HCU_GROUPED_GEMM_PREFILL_DEFINITION})
 endif()
 ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
@@ -667,7 +659,7 @@ target_link_libraries(tile_example_grouped_gemm_device_args_query_test
     PRIVATE ck_tile_hcu_grouped_gemm)
 if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
-        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+        PRIVATE ${HCU_GROUPED_GEMM_SMALL_M_DEFINITION})
 endif()
 if(HCU_GROUPED_GEMM_RDC_BUILD)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
@@ -744,6 +736,25 @@ if(TARGET ck_tile_hcu_grouped_gemm_prefill_wasp)
         set_tests_properties(${wasp_test} PROPERTIES
             LABELS "hcu;ck_tile;grouped_gemm;wasp;device_args;smoke")
     endforeach()
+endif()
+
+if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_v7_ranges
+        COMMAND tile_example_grouped_gemm_device_args_benchmark
+                --dtype=bf16 --layout=NN --group-lengths=128,512,264 --m=512 --n=512 --k=128
+                --backend=ck --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_v7_ranges PROPERTIES
+        LABELS "hcu;ck_tile;grouped_gemm;device_args;example;correctness"
+        ENVIRONMENT "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V7_NN=1"
+        PASS_REGULAR_EXPRESSION "SELECT instance_id=5000 .*SUMMARY result=PASS")
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_v8_ranges
+        COMMAND tile_example_grouped_gemm_device_args_benchmark
+                --dtype=bf16 --layout=TN --groups=3 --m=264 --n=512 --k=128
+                --backend=ck --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_v8_ranges PROPERTIES
+        LABELS "hcu;ck_tile;grouped_gemm;device_args;example;correctness"
+        ENVIRONMENT "CK_TILE_GROUPED_GEMM_ENABLE_BF16_V8_TN=1"
+        PASS_REGULAR_EXPRESSION "SELECT instance_id=5001 .*SUMMARY result=PASS")
 endif()
 
 # 通用 ragged frontend smoke：不包含任何 consumer workload 名称。NT/NN 将

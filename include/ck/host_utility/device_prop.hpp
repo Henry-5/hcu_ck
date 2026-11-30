@@ -30,7 +30,7 @@ enum struct HCUTargetEnum
 
 inline std::string get_device_name()
 {
-    static const auto& ctx = ck_tile::hcu_device_ctx::get_instance();
+    const auto& ctx = ck_tile::hcu_device_ctx::get_instance();
 
     const std::string raw_name(ctx.device_prop().gcnArchName);
 
