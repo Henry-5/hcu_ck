@@ -302,6 +302,30 @@ function(ck_tile_hcu_grouped_gemm_apply_codegen target_name)
     endif()
 endfunction()
 
+# Preserve the code-generation options used to validate the three decode
+# pipelines. Keep this provider separate from the generic source manifest so
+# external consumers cannot silently compile it with different options.
+function(ck_tile_hcu_grouped_gemm_apply_small_m_codegen target_name)
+    target_compile_options(${target_name} PRIVATE
+        "SHELL: -mllvm -support-768-vgprs=true"
+        "-fno-offload-uniform-block"
+        "SHELL: -mllvm --lsr-drop-solution=1"
+        "SHELL: -mllvm -enable-post-misched=0"
+        "SHELL: -mllvm -disable-machine-sink"
+        "SHELL: -mllvm -disable-code-sink"
+        "-fno-gpu-rdc")
+endfunction()
+
+if(GPU_TARGETS MATCHES "gfx936" AND NOT HCU_GROUPED_GEMM_RDC_BUILD)
+    add_library(ck_tile_hcu_grouped_gemm_small_m_bf16 STATIC EXCLUDE_FROM_ALL
+        instances/grouped_gemm_small_m_bf16_nt_device_args.cpp)
+    target_include_directories(ck_tile_hcu_grouped_gemm_small_m_bf16
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+    set_target_properties(ck_tile_hcu_grouped_gemm_small_m_bf16
+        PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(ck_tile_hcu_grouped_gemm_small_m_bf16)
+endif()
+
 # Compile the exact CK-owned provider manifest as its own archive. Consumers
 # such as Primus compile these same sources, whose DEVICE_ARGS_ONLY and
 # REGISTRY_ONLY wrappers keep the new device-args closure independent from the
@@ -427,6 +451,12 @@ set_target_properties(ck_tile_hcu_grouped_gemm PROPERTIES POSITION_INDEPENDENT_C
 ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm)
 target_link_libraries(ck_tile_hcu_grouped_gemm
     PUBLIC ck_tile_hcu_grouped_gemm_device_args_providers)
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_link_libraries(ck_tile_hcu_grouped_gemm
+        PUBLIC ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_compile_definitions(ck_tile_hcu_grouped_gemm
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+endif()
 if(TARGET ck_tile_hcu_grouped_gemm_v7_v8_bf16)
     # Pair the dispatch (grouped_gemm_device_args.cpp) and the selector route
     # with the entries this archive actually provides: an arch build without
@@ -552,6 +582,25 @@ add_test(NAME tile_example_grouped_gemm_selector_test
 set_tests_properties(tile_example_grouped_gemm_selector_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;selector")
 
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    add_executable(tile_example_grouped_gemm_small_m_test EXCLUDE_FROM_ALL
+        grouped_gemm_small_m_test.cpp)
+    ck_tile_hcu_grouped_gemm_apply_small_m_codegen(tile_example_grouped_gemm_small_m_test)
+    add_test(NAME tile_example_grouped_gemm_small_m_test
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_small_m_test>)
+    set_tests_properties(tile_example_grouped_gemm_small_m_test
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;correctness")
+
+    add_executable(tile_example_grouped_gemm_small_m_capi_test EXCLUDE_FROM_ALL
+        grouped_gemm_small_m_capi_test.cpp)
+    target_link_libraries(tile_example_grouped_gemm_small_m_capi_test
+        PRIVATE ck_tile_hcu_grouped_gemm)
+    add_test(NAME tile_example_grouped_gemm_small_m_capi_test
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_small_m_capi_test>)
+    set_tests_properties(tile_example_grouped_gemm_small_m_capi_test
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;device_args;correctness")
+endif()
+
 # Host-only quant contract/selector test. It covers the reported gfx938
 # group-count-sensitive cases without linking or launching a device provider.
 add_executable(tile_example_grouped_gemm_quant_selector_test EXCLUDE_FROM_ALL
@@ -595,6 +644,10 @@ ck_tile_hcu_grouped_gemm_apply_default_route_disables(
     tile_example_grouped_gemm_device_args_query_test)
 target_link_libraries(tile_example_grouped_gemm_device_args_query_test
     PRIVATE ck_tile_hcu_grouped_gemm)
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
+        PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+endif()
 if(HCU_GROUPED_GEMM_RDC_BUILD)
     target_compile_definitions(tile_example_grouped_gemm_device_args_query_test
         PRIVATE CK_TILE_GROUPED_GEMM_DEVICE_ARGS_RDC_BUILD)
@@ -646,6 +699,16 @@ add_test(NAME tile_example_grouped_gemm_device_args_benchmark_smoke
             --time=0 --correctness-repeats=1)
 set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;example;smoke")
+if(TARGET ck_tile_hcu_grouped_gemm_small_m_bf16)
+    add_test(NAME tile_example_grouped_gemm_device_args_benchmark_small_m_smoke
+        COMMAND $<TARGET_FILE:tile_example_grouped_gemm_device_args_benchmark>
+                --m=32 --n=256 --k=512 --groups=2
+                --dtype=bf16 --layout=NT --backend=ck
+                --time=0 --correctness-repeats=1)
+    set_tests_properties(tile_example_grouped_gemm_device_args_benchmark_small_m_smoke
+        PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;small_m;device_args;example;smoke"
+                   PASS_REGULAR_EXPRESSION "small_m.selected")
+endif()
 
 # 通用 ragged frontend smoke：不包含任何 consumer workload 名称。NT/NN 将
 # group lengths 解释为 M，TN 将其解释为 K；capacity 与 logical lengths 分离。

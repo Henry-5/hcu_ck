@@ -120,7 +120,7 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 20> expected{{
+    constexpr std::array<CandidateExpected, 21> expected{{
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BW_FAMILY_SELECTED_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_BW_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
@@ -226,6 +226,12 @@ int main()
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1,
+         CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1},
     }};
     std::set<std::string> names;
     bool passed = true;
@@ -255,6 +261,24 @@ int main()
     const auto target = ck_tile::get_hcu_target_enum();
     if(target == ck_tile::hcu_target_enum::gfx936)
     {
+        auto small_m = make_fixed_m_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                            CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
+                                            3, 32, 257, 136);
+        auto legacy_small_m = make_selection();
+        passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(&small_m, &legacy_small_m) == 0;
+        passed &= legacy_small_m.instance_id != CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1;
+        small_m.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT) && \
+    !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_RDC_BUILD)
+        passed &= expect_selection(small_m, CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1,
+                                   "gfx936_small_m_contract");
+#else
+        passed &= expect_selection(small_m, legacy_small_m.instance_id,
+                                   "gfx936_small_m_provider_unavailable");
+#endif
+        small_m.policy_disable_flags = CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1;
+        passed &= expect_selection(small_m, legacy_small_m.instance_id, "gfx936_small_m_rollback");
+
         auto selected = make_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
                                      CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,
                                      1,

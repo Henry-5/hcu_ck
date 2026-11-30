@@ -4,6 +4,37 @@
 `DeviceGroupedGemm_*` library/factory 路径不同，也和
 `example_hcu/ck_tile/17_fused_moe` 下的 MoE 专用 group GEMM 不同。
 
+## BF16 NT decode：三条 SmallM 流水
+
+gfx936 的 `1 <= M <= 256` decode 由 private、cooperative、stripe 三条流水覆盖。
+private 内的寄存器搬运和 direct-to-LDS 是同一流水的编译期取数策略。
+tile、wave 数及 private 搬运策略由 `select_grouped_gemm_small_m_config` 选择，
+cooperative 的缓存和同步策略由 `grouped_gemm_small_m_policy.hpp` 选择；
+具体实现、支持条件和测试方法见 [SmallM 说明](grouped_gemm_small_m.md)。
+
+生产 device-args selector 使用 stable InstanceId `6000`。调用方需在
+`problem_flags` 中设置 `CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1`，
+承诺所有 group 的 common M/N/K 与设备描述符一致，A/B 地址 16 字节对齐，
+`lda/ldb >= K` 且为 8 的倍数，`M*lda*2` 和 `N*ldb*2` 均小于 2 GiB
+（包括末行 padding），`ldc >= N`，
+`k_batch=1`。完整合同以公开头文件中的 flag 注释为准。
+selector 还检查 gfx936、BF16 NT、`K % 8 == 0`、group 数和维度边界；
+缺少合同、ragged/empty group、其他架构或超出 decode 范围时沿用原路由。
+`CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1` 可显式关闭此路由。
+
+`tile_example_grouped_gemm_device_args_benchmark` 会为满足上述条件的自建 packed
+输入设置合同；旧 host-descriptor CLI 不接入此 selector。构建和验证：
+
+```bash
+cmake --build . --target tile_example_grouped_gemm_small_m_test \
+  tile_example_grouped_gemm_small_m_capi_test \
+  tile_example_grouped_gemm_selector_test -j 4
+ctest -R 'tile_example_grouped_gemm_(small_m.*|selector_test)$' --output-on-failure
+```
+
+SmallM provider 使用独立 archive 保留已验证的编译选项；仅在包含 gfx936 的
+non-RDC 构建中启用，RDC 和未链接 provider 的构建保留原 selector 路由。
+
 ## 关注的目标
 
 当前 FP16/BF16 最小 smoke 使用已有 fast-build target：

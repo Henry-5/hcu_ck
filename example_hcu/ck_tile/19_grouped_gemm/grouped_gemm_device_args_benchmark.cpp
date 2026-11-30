@@ -1399,6 +1399,20 @@ int run(const Options& options)
     problem.k             = plan.variable_k ? device_dimension(plan.capacity)
                                             : common_dimension(options.k);
 
+    // This example owns the packed allocations and descriptors: hipMalloc
+    // aligns each base, and K%8 keeps all per-group A/B bases 16-byte aligned.
+    // Only attest the SmallM contract when these actual inputs satisfy it.
+    constexpr std::int64_t max_small_m_elements = ((std::int64_t{1} << 31) - 1) / 2;
+    if(std::is_same_v<T, ck_tile::bf16_t> && options.layout == "NT" &&
+       options.group_lengths.empty() && options.group_count > 0 &&
+       options.group_count <= 65535 && options.m > 0 && options.m <= 256 &&
+       options.n > 0 && options.k > 0 && options.k % 8 == 0 &&
+       options.k <= max_small_m_elements / options.m &&
+       options.n <= max_small_m_elements / options.k)
+    {
+        problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
+    }
+
     // 关键流程 2：pure selector 只返回已经预编译的 stable InstanceId；这里不会
     // 根据 M/N/K 在运行时实例化任何 C++ template。
     ck_tile_hcu_grouped_gemm_selection_v1 selection{};

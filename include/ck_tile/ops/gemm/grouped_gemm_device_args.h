@@ -67,7 +67,8 @@ typedef enum ck_tile_hcu_grouped_gemm_instance_id_v1
     // v7: the uniform Direct-to-LDS NN / TN kernels driven through the
     // device-args ABI.
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1 = 5000,
-    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1 = 6000
 } ck_tile_hcu_grouped_gemm_instance_id_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
@@ -76,7 +77,8 @@ typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1 = 1,
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX938_MLS_V1 = 2,
     CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V4_V1 = 3,
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1 = 4
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1 = 4,
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1 = 5
 } ck_tile_hcu_grouped_gemm_candidate_family_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_architecture_mask_v1
@@ -101,7 +103,9 @@ typedef enum ck_tile_hcu_grouped_gemm_layout_mask_v1
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1
 {
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0,
+    // Requires PROBLEM_SMALL_M_INPUTS_COMPATIBLE and its descriptor guarantees.
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1 = 1u << 1
 } ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_dimension_kind_v1
@@ -115,7 +119,20 @@ typedef enum ck_tile_hcu_grouped_gemm_problem_flags_v1
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 = 1u << 0,
     // Set only when the caller knows that host-visible per-group logical lengths differ.
     // A DEVICE_LENGTHS_WITH_CAPACITY dimension may still describe homogeneous groups.
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1  = 1u << 1
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1  = 1u << 1,
+    // Caller promise, not a request to validate device memory. Every descriptor
+    // has the host's common M/N/K, k_batch=1, 16-byte aligned A/B pointers,
+    // positive lda/ldb >= K divisible by eight elements, positive ldc >= N,
+    // and descriptor byte spans M*lda*2 and N*ldb*2 strictly below 2 GiB,
+    // including the last row's padding. These spans bound the buffer resources.
+    // The operation is C=AB (alpha=1, beta=0), with BF16 row-major A[M,K],
+    // B[N,K], C[M,N]. Normal allocation and non-overlap obligations apply.
+    // SmallM ignores descriptor block_start/end and computes its own grid.
+    // Selection additionally checks gfx936, BF16 NT, common dimensions,
+    // 1<=G<=65535, 1<=M<=256, N>0, K>0, K%8==0, no ragged/empty groups,
+    // and packed A/B spans <2 GiB. Sizes/strides use signed 32-bit descriptors.
+    // Without this promise the previous selector routes remain in effect.
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1 = 1u << 2
 } ck_tile_hcu_grouped_gemm_problem_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1
@@ -127,7 +144,8 @@ typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_ALIGNED_V1       = 4,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_BF16_PADDING_V1  = 5,
     CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_N_ALIGNED_V1     = 6,
-    CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_FALLBACK_V1      = 7
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_V4_FALLBACK_V1      = 7,
+    CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1 = 6000
 } ck_tile_hcu_grouped_gemm_selection_reason_v1;
 
 // These opt-outs expose CK's rollback policy without letting a consumer name
@@ -139,7 +157,8 @@ typedef enum ck_tile_hcu_grouped_gemm_policy_disable_flags_v1
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_DSREADM_V1 = 1u << 2,
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX938_MLS_V1 = 1u << 3,
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_BF16_NN_PROMOTED_V1 = 1u << 4,
-    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1 = 1u << 5
+    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1 = 1u << 5,
+    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1 = 1u << 6
 } ck_tile_hcu_grouped_gemm_policy_disable_flags_v1;
 
 typedef struct ck_tile_hcu_grouped_gemm_dimension_v1

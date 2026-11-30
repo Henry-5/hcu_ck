@@ -71,6 +71,12 @@ struct GroupedGemmProblem
     GroupedGemmDimensionSummary k  = {};
     bool may_have_empty_groups     = false;
     bool group_lengths_are_ragged  = false;
+    // Caller guarantees the SmallM device-descriptor contract: common M/N/K,
+    // k_batch=1, 16-byte aligned A/B, lda/ldb >= K and divisible by eight,
+    // ldc >= N, and descriptor spans M*lda*2 and N*ldb*2 strictly below 2 GiB
+    // (including the last row's padding). The operation is C=AB, alpha=1/beta=0.
+    // This summary has no pointers or strides, so the selector cannot verify it.
+    bool small_m_inputs_are_compatible = false;
 };
 
 // Policy is an explicit input so selection is deterministic and testable.
@@ -111,6 +117,7 @@ struct GroupedGemmSelectorPolicy
     // need a rebuild; the disable side of those switches wins.
     bool enable_bf16_v7_nn = false;
     bool enable_bf16_v8_tn = false;
+    bool enable_gfx936_small_m = true;
 };
 
 // The v7 kernels carry their group table in the kernel argument, and that
@@ -144,6 +151,7 @@ enum class GroupedGemmInstanceId
     // instances).
     v7_bf16_nn                                     = 5000,
     v8_bf16_tn                                     = 5001,
+    gfx936_bf16_nt_small_m                          = 6000,
 };
 
 enum class GroupedGemmCandidateFamily
@@ -153,6 +161,7 @@ enum class GroupedGemmCandidateFamily
     gfx938_mls,
     v4,
     v7,
+    small_m,
 };
 
 struct GroupedGemmCandidateIdentity
@@ -162,7 +171,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 20>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -229,6 +238,9 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 20>
         {GroupedGemmInstanceId::v8_bf16_tn,
          "v8.tn_ab.uniform_d2l.256x256x16",
          GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
+         "small_m.selected",
+         GroupedGemmCandidateFamily::small_m},
     }};
 
 constexpr const GroupedGemmCandidateIdentity*
@@ -263,6 +275,7 @@ enum class GroupedGemmSelectionReason
     v8_bf16_tn,
     v4_n_aligned,
     v4_fallback,
+    gfx936_bf16_nt_small_m = 6000,
 };
 
 struct GroupedGemmSelection
@@ -300,6 +313,26 @@ constexpr std::int64_t grouped_gemm_selector_m_extent(const GroupedGemmProblem& 
                : problem.m.extent;
 }
 
+// Check only host-visible requirements. Actual strides, alignment and physical
+// spans are covered by small_m_inputs_are_compatible, not inferred from sizes.
+constexpr bool is_grouped_gemm_small_m_compatible(const GroupedGemmProblem& problem)
+{
+    constexpr std::int64_t max_input_elements = ((std::int64_t{1} << 31) - 1) / 2;
+    return problem.small_m_inputs_are_compatible &&
+           problem.arch == GroupedGemmArch::gfx936 &&
+           problem.data_type == GroupedGemmDataType::bf16 &&
+           problem.layout == GroupedGemmLayout::nt &&
+           problem.m.kind == GroupedGemmDimensionKind::common &&
+           problem.n.kind == GroupedGemmDimensionKind::common &&
+           problem.k.kind == GroupedGemmDimensionKind::common &&
+           !problem.may_have_empty_groups && !problem.group_lengths_are_ragged &&
+           problem.group_count > 0 && problem.group_count <= 65535 &&
+           problem.m.extent > 0 && problem.m.extent <= 256 && problem.n.extent > 0 &&
+           problem.k.extent > 0 && problem.k.extent % 8 == 0 &&
+           problem.k.extent <= max_input_elements / problem.m.extent &&
+           problem.n.extent <= max_input_elements / problem.k.extent;
+}
+
 constexpr std::int64_t grouped_gemm_selector_k_extent(const GroupedGemmProblem& problem)
 {
     return problem.k.kind == GroupedGemmDimensionKind::device_lengths_with_capacity
@@ -314,6 +347,12 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
     if(!is_valid_grouped_gemm_problem(problem))
     {
         return {};
+    }
+
+    if(policy.enable_gfx936_small_m && is_grouped_gemm_small_m_compatible(problem))
+    {
+        return {GroupedGemmInstanceId::gfx936_bf16_nt_small_m,
+                GroupedGemmSelectionReason::gfx936_bf16_nt_small_m};
     }
 
     const auto effective_m = grouped_gemm_selector_m_extent(problem);

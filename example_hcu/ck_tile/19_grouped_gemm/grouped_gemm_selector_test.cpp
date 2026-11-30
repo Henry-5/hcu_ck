@@ -611,6 +611,91 @@ int run_table_tests()
     return failures;
 }
 
+int run_small_m_tests()
+{
+    GroupedGemmProblem baseline{};
+    baseline.arch = GroupedGemmArch::gfx936;
+    baseline.data_type = GroupedGemmDataType::bf16;
+    baseline.layout = GroupedGemmLayout::nt;
+    baseline.group_count = 3;
+    baseline.m = GroupedGemmDimensionSummary::Common(32);
+    baseline.n = GroupedGemmDimensionSummary::Common(257);
+    baseline.k = GroupedGemmDimensionSummary::Common(136);
+    baseline.small_m_inputs_are_compatible = true;
+    constexpr auto small_m = GroupedGemmInstanceId::gfx936_bf16_nt_small_m;
+    int failures = 0, cases = 0;
+    for(int m : {1, 17, 32, 64, 128, 255, 256})
+        for(int k : {8, 136, 4096, 4104})
+        {
+            auto problem = baseline;
+            problem.m.extent = m;
+            problem.k.extent = k;
+            const auto actual = select_grouped_gemm_candidate(problem);
+            ++cases;
+            if(actual.instance_id != small_m ||
+               actual.reason != GroupedGemmSelectionReason::gfx936_bf16_nt_small_m)
+            {
+                std::cerr << "SMALL_M_SELECTION_MISMATCH M=" << m << " K=" << k << '\n';
+                ++failures;
+            }
+        }
+    // Rejected SmallM contracts must preserve the preexisting fallback choice.
+    const auto reject = [&](const char* name, auto mutate) {
+        auto problem = baseline;
+        mutate(problem);
+        auto legacy = problem;
+        legacy.small_m_inputs_are_compatible = false;
+        const auto actual = select_grouped_gemm_candidate(problem);
+        const auto expected = select_grouped_gemm_candidate(legacy);
+        ++cases;
+        if(actual.instance_id == small_m || actual.instance_id != expected.instance_id)
+        {
+            std::cerr << "SMALL_M_GATE_MISMATCH name=" << name << '\n';
+            ++failures;
+        }
+    };
+    reject("missing descriptor promise", [](auto& p) { p.small_m_inputs_are_compatible = false; });
+    reject("fp16", [](auto& p) { p.data_type = GroupedGemmDataType::fp16; });
+    reject("NN", [](auto& p) { p.layout = GroupedGemmLayout::nn; });
+    reject("TN", [](auto& p) { p.layout = GroupedGemmLayout::tn; });
+    reject("gfx938", [](auto& p) { p.arch = GroupedGemmArch::gfx938; });
+    reject("gfx946", [](auto& p) { p.arch = GroupedGemmArch::gfx946; });
+    reject("unsupported arch", [](auto& p) { p.arch = GroupedGemmArch::unsupported; });
+    reject("M257", [](auto& p) { p.m.extent = 257; });
+    reject("M0", [](auto& p) { p.m.extent = 0; });
+    reject("N0", [](auto& p) { p.n.extent = 0; });
+    reject("K0", [](auto& p) { p.k.extent = 0; });
+    reject("K not eight aligned", [](auto& p) { p.k.extent = 135; });
+    reject("ragged", [](auto& p) { p.group_lengths_are_ragged = true; });
+    reject("possibly empty", [](auto& p) { p.may_have_empty_groups = true; });
+    reject("M capacity", [](auto& p) { p.m = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(32); });
+    reject("N capacity", [](auto& p) { p.n = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(257); });
+    reject("K capacity", [](auto& p) { p.k = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(136); });
+    reject("no groups", [](auto& p) { p.group_count = 0; });
+    reject("group grid overflow", [](auto& p) { p.group_count = 65536; });
+    reject("N int32 overflow", [](auto& p) { p.n.extent = 1LL << 31; });
+    reject("K int32 overflow", [](auto& p) { p.k.extent = 1LL << 31; });
+    reject("B packed span reaches 2GiB", [](auto& p) { p.n.extent = 1048576; p.k.extent = 1024; });
+    reject("A packed span reaches 2GiB", [](auto& p) {
+        p.m.extent = 256; p.n.extent = 1; p.k.extent = 4194304;
+    });
+    GroupedGemmSelectorPolicy disabled{};
+    disabled.enable_gfx936_small_m = false;
+    auto legacy = baseline;
+    legacy.small_m_inputs_are_compatible = false;
+    const auto actual = select_grouped_gemm_candidate(baseline, disabled);
+    ++cases;
+    if(actual.instance_id == small_m ||
+       actual.instance_id != select_grouped_gemm_candidate(legacy).instance_id)
+    {
+        std::cerr << "SMALL_M_DISABLE_MISMATCH\n";
+        ++failures;
+    }
+    if(failures == 0)
+        std::cout << "SELECTOR_SMALL_M_PASS cases=" << cases << '\n';
+    return failures;
+}
+
 int compare_golden(const std::string& golden_path, const std::string& diff_path)
 {
     std::ifstream input(golden_path);
@@ -694,7 +779,7 @@ int main(int argc, char* argv[])
 {
     try
     {
-        int failures = run_table_tests();
+        int failures = run_table_tests() + run_small_m_tests();
         std::string golden_path;
         std::string diff_path;
         for(int i = 1; i < argc; ++i)

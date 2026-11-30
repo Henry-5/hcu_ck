@@ -39,6 +39,11 @@ extern "C" int ck_tile_hcu_grouped_gemm_registry_fp16_device_args(
 extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t, std::uint32_t, void*, int, std::uint32_t, hipStream_t);
 
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+extern "C" int ck_tile_hcu_grouped_gemm_small_m_bf16_nt_device_args(
+    void*, int, std::int64_t, std::int64_t, std::int64_t, hipStream_t);
+#endif
+
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
 extern "C" int
 ck_tile_hcu_grouped_gemm_bw_family_bf16_nn_rr_fixed_srd_lds8_boundary_lds0_vmem0_device_args(
@@ -133,17 +138,26 @@ static_assert(static_cast<std::uint32_t>(InstanceId::v8_bf16_tn) ==
               CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1);
 static_assert(static_cast<std::int32_t>(ck_tile::GroupedGemmCandidateFamily::v7) ==
               CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1);
+static_assert(static_cast<std::uint32_t>(InstanceId::gfx936_bf16_nt_small_m) ==
+              CK_TILE_HCU_GROUPED_GEMM_INSTANCE_GFX936_BF16_NT_SMALL_M_V1);
+static_assert(static_cast<std::int32_t>(ck_tile::GroupedGemmCandidateFamily::small_m) ==
+              CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_SMALL_M_V1);
+static_assert(static_cast<std::int32_t>(
+                  ck_tile::GroupedGemmSelectionReason::gfx936_bf16_nt_small_m) ==
+              CK_TILE_HCU_GROUPED_GEMM_SELECTION_GFX936_BF16_NT_SMALL_M_V1);
 
 constexpr std::uint32_t KnownProblemFlags =
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 |
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1 |
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1;
 constexpr std::uint32_t KnownPolicyFlags =
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BW_FAMILY_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_V3_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_DSREADM_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX938_MLS_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_BF16_NN_PROMOTED_V1 |
-    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1;
+    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1 |
+    CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1;
 
 bool all_zero(const std::uint64_t* values, std::size_t count)
 {
@@ -265,6 +279,9 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     problem.group_lengths_are_ragged =
         (source->problem_flags &
          CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1) != 0;
+    problem.small_m_inputs_are_compatible =
+        (source->problem_flags &
+         CK_TILE_HCU_GROUPED_GEMM_PROBLEM_SMALL_M_INPUTS_COMPATIBLE_V1) != 0;
     if((status = convert_dimension(source->m, problem.m)) != 0 ||
        (status = convert_dimension(source->n, problem.n)) != 0 ||
        (status = convert_dimension(source->k, problem.k)) != 0)
@@ -287,6 +304,8 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     policy.enable_bf16_tn_logical_k_tail =
         (disabled &
          CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BF16_TN_LOGICAL_K_TAIL_V1) == 0;
+    policy.enable_gfx936_small_m =
+        (disabled & CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_SMALL_M_V1) == 0;
 
     // CK-owned rollback switches. The selector itself is a pure function of
     // Problem+Policy; env handling stays in this adapter so same-process A/B
@@ -313,6 +332,11 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     // be selectable.
     policy.enable_bf16_v7_nn = false;
     policy.enable_bf16_v8_tn = false;
+#endif
+
+#if !defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+    // Never select a candidate that this archive cannot launch.
+    policy.enable_gfx936_small_m = false;
 #endif
 
 #if defined(CK_TILE_GROUPED_GEMM_P1_FAMILY_A_V3_128_GFX938_DISABLE)
@@ -351,6 +375,8 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     // different kernel behind the specialized ID.
     policy.enable_bw_selected      = false;
     policy.enable_gfx938_mls_large = false;
+    // SmallM has been validated only with its non-RDC gfx936 code objects.
+    policy.enable_gfx936_small_m   = false;
 #endif
 
     return ck_tile::is_valid_grouped_gemm_problem(problem)
@@ -390,6 +416,14 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     switch(instance_id)
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
+#if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
+        if(ck_tile::is_grouped_gemm_small_m_compatible(problem))
+            return ck_tile_hcu_grouped_gemm_small_m_bf16_nt_device_args(
+                device_args, groups, problem.m.extent, problem.n.extent, problem.k.extent,
+                stream);
+#endif
+        break;
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         if(dtype == ck_tile::GroupedGemmDataType::fp16)
         {
@@ -513,6 +547,12 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     switch(id)
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::gfx936_bf16_nt_small_m:
+        architecture_mask = ArchGfx936;
+        data_type_mask     = DTypeBf16;
+        layout_mask        = LayoutNt;
+        contract_flags = CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_SMALL_M_INPUTS_V1;
+        break;
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         architecture_mask = ArchGfx936;
         layout_mask        = LayoutNt | LayoutNn;
