@@ -17,17 +17,36 @@ int main()
                   n_linear.group_n == 12);
 
     constexpr auto m_band = make_grouped_gemm_wasp_traversal(16, {4096, 6144, 2048});
-    static_assert(m_band.m_fast && m_band.snake && m_band.group_m == 8 && m_band.group_n == 24);
-    constexpr auto m_turn = m_band.tile_at(8 * 24, 16, 24);
-    static_assert(m_turn.m == 8 && m_turn.n == 23);
+    static_assert(m_band.m_fast && m_band.snake && m_band.group_m == 8 && m_band.group_n == 8);
+    constexpr auto m_turn = m_band.tile_at(8 * 8, 16, 24);
+    static_assert(m_turn.m == 8 && m_turn.n == 7);
     // The first extra N element starts a thirteenth tile. The last band has width 5.
     constexpr auto n_band = make_grouped_gemm_wasp_traversal(4, {3328, 3073, 512});
-    static_assert(!n_band.m_fast && n_band.snake && n_band.group_m == 13 && n_band.group_n == 8);
-    constexpr auto n_turn = n_band.tile_at(13 * 8, 13, 13);
+    static_assert(!n_band.m_fast && n_band.snake && n_band.group_m == 8 && n_band.group_n == 8);
+    constexpr auto n_turn = n_band.tile_at(8 * 8, 13, 13);
     constexpr auto last   = n_band.tile_at(13 * 13 - 1, 13, 13);
-    static_assert(n_turn.m == 12 && n_turn.n == 8 && last.m == 0 && last.n == 12);
+    static_assert(n_turn.m == 7 && n_turn.n == 8 && last.m == 8 && last.n == 12);
     constexpr auto long_k = make_grouped_gemm_wasp_traversal(8, {16384, 4096, 7168});
-    static_assert(!long_k.m_fast && long_k.snake && long_k.group_m == 64 && long_k.group_n == 8);
+    static_assert(!long_k.m_fast && long_k.snake && long_k.group_m == 16 && long_k.group_n == 10);
+    constexpr auto first_turn = long_k.tile_at(160, 64, 16);
+    static_assert(first_turn.m == 15 && first_turn.n == 10);
+    constexpr auto next_strip = long_k.tile_at(256, 64, 16);
+    static_assert(next_strip.m == 16 && next_strip.n == 0);
+    constexpr auto medium_band = make_grouped_gemm_wasp_traversal(8, {8192, 4096, 7168});
+    static_assert(!medium_band.m_fast && medium_band.snake && medium_band.group_m == 32 &&
+                  medium_band.group_n == 8);
+    constexpr auto capped = make_grouped_gemm_wasp_traversal(8, {40 * 256, 16 * 256, 6144});
+    static_assert(capped.group_m == 32 && capped.group_n == 8);
+    constexpr auto next_band = capped.tile_at(32 * 16, 40, 16);
+    static_assert(next_band.m == 32 && next_band.n == 0);
+    static_assert(make_grouped_gemm_wasp_traversal(12, {8192, 4096, 7168}).group_m == 8);
+    static_assert(make_grouped_gemm_wasp_traversal(8, {16384, 4096, 4096}).group_m == 8);
+    // At 13 N tiles both axes of the final 16x10 packet are partial.
+    constexpr auto edge_band = make_grouped_gemm_wasp_traversal(8, {52 * 256, 13 * 256, 6144});
+    static_assert(edge_band.group_m == 16 && edge_band.group_n == 10);
+    constexpr auto edge_last = edge_band.tile_at(52 * 13 - 1, 52, 13);
+    static_assert(edge_last.m == 48 && edge_last.n == 12);
+    static_assert(make_grouped_gemm_wasp_traversal(8, {17408, 4352, 7168}).group_m == 8);
     static_assert(make_grouped_gemm_wasp_traversal(8, {}).group_m == 0);
     static_assert(make_grouped_gemm_wasp_traversal(8, {256, 6144, 2048}).group_m == 0);
 

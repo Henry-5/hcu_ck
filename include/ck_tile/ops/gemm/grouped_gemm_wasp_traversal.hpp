@@ -132,8 +132,8 @@ constexpr int grouped_gemm_wasp_main_tiles(int tiles, int cus)
 }
 
 // gfx936 BF16 NT prefill uses 256x256 output tiles. The shorter axis varies
-// fastest (N on ties). Above 12 N tiles, alternate the slow-axis direction
-// between consecutive width-8 bands.
+// fastest (N on ties). Snake traversals alternate the slow-axis direction
+// between adjacent packets in the same strip.
 constexpr GroupedGemmWaspTraversal
 make_grouped_gemm_wasp_traversal(int groups, GroupedGemmWaspShape shape)
 {
@@ -147,8 +147,16 @@ make_grouped_gemm_wasp_traversal(int groups, GroupedGemmWaspShape shape)
         return mt < nt ? GroupedGemmWaspTraversal{mt, 1, true, false}
                        : GroupedGemmWaspTraversal{1, nt, false, false};
 
-    return mt < nt ? GroupedGemmWaspTraversal{8, nt, true, true}
-                   : GroupedGemmWaspTraversal{mt, 8, false, true};
+    // For long K and 13–16 N tiles, the measured N-fast packet depends on
+    // the aspect ratio and, at intermediate heights, the B prefetch schedule.
+    if(nt <= 16 && k >= 6144)
+    {
+        if(mt >= 4 * nt)
+            return {16, 10, false, true};
+        if(mt >= 2 * nt && grouped_gemm_wasp_early_b_loads(groups, shape) == 0)
+            return {mt < 32 ? mt : 32, 8, false, true};
+    }
+    return {8, 8, mt < nt, true};
 }
 
 } // namespace ck_tile
