@@ -45,13 +45,13 @@ gfx936 的 producer-A WASP 使用 256×256 输出 tile。对满足 packed 描述
 实例选定后，WASP 的 host 启动代码按单个 GEMM 的输出 tile 数选择 CTA 遍历顺序。
 `mt = ceil(M/256)`，`nt = ceil(N/256)`。通常先遍历 tile 数较少的一维，数量相等时选 N。
 
-- `nt ≤ 12` 时沿较短轴走完整行或整列。
+- `nt ≤ 12` 时沿较短轴走完整行或整列。A0097 的每行覆盖全部 8 个 N tile，用 `x ^ ((2*y) & (nt-1))` 排列该行的列。
 - `nt > 12` 时默认按 8×8 个输出 tile 分块。在同一条慢轴带内，相邻快轴块交替反转慢轴方向，边缘块采用实际剩余宽高。
 - `13 ≤ nt ≤ 16` 且 `K ≥ 6144` 时，对高瘦输出网格细分。若 `mt ≥ 4 × nt`，采用 16×10 分块。若 `2 × nt ≤ mt < 4 × nt` 且 consumer 在 Q0 发出 0 条 B load，采用 32×8 分块，M 不足 32 时取剩余高度。两者均 N 连续并开启蛇形。
 
 例如 M=16384、N=4096、K=7168 对应 64×16 个输出 tile。先沿 M 从 0 到 15 逐行扫 N=0…9，再沿 M 从 15 到 0 扫 N=10…15，随后进入 M=16…31 的慢轴带。[遍历映射和选型规则](../../../include/ck_tile/ops/gemm/grouped_gemm_wasp_traversal.hpp)
 
-实例 7000 已集成 consumer B 的硬件 cache swizzle、16 行 LDS 微块重排和 64 行 BF16 宽写。WASP 启动时根据共同 K 选择末轮交错写回或主循环结束后写回。六组吞吐、K=8192 的完整输出校验和 LDS bank conflict 计数见 [prefill WASP 优化记录](grouped_gemm_prefill_wasp.md)。
+实例 7000 已集成 consumer B 的硬件 cache swizzle、16 行 LDS 微块重排和 64 行 BF16 宽写。A0097、A0701 和 A0705 的完整 256×256 tile 在 K 循环之后写回。A0705 末批的 128×128 象限仍与最后 K16 交错写回。其余路径按共同 K 选择写回时机。六组吞吐、K=8192 的完整输出校验和 LDS bank conflict 计数见 [prefill WASP 优化记录](grouped_gemm_prefill_wasp.md)。
 
 ## BF16 NT decode：三条 SmallM 流水
 

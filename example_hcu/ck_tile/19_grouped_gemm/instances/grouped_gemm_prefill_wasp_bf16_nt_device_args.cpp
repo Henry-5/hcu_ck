@@ -3,16 +3,13 @@
 
 #include "grouped_gemm_impl.hpp"
 
+int launch_grouped_gemm_prefill_wasp_full_tiles(void*, int, int, int, int, hipStream_t);
+
 int launch_grouped_gemm_prefill_wasp(void* args, int groups, int m, int n, int k,
                                      hipStream_t stream)
 {
-    using T   = ck_tile::bf16_t;
-    using Row = ck_tile::tensor_layout::gemm::RowMajor;
-    using Col = ck_tile::tensor_layout::gemm::ColumnMajor;
-    using Config = GemmConfigWasp256<T>;
-    const int tiles = groups * ck_tile::integer_divide_ceil(m, Config::M_Tile) *
-                      ck_tile::integer_divide_ceil(n, Config::N_Tile);
-    grouped_gemm_tileloop<Config, Row, Col, Row, T, T, float, T>(
-        ck_tile::stream_config{stream}, groups, args, {}, false, 0, tiles, {m, n, k});
-    return static_cast<int>(hipGetLastError());
+    if(ck_tile::grouped_gemm_wasp_full_n_fast(groups, {m, n, k}))
+        return launch_grouped_gemm_prefill_wasp_full_tiles(args, groups, m, n, k, stream);
+    using Config = GemmConfigWasp256<ck_tile::bf16_t, false, false>;
+    return launch_grouped_gemm_prefill_wasp_config<Config>(args, groups, m, n, k, stream);
 }

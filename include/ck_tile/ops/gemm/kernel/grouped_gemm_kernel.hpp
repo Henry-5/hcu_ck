@@ -66,22 +66,31 @@ struct is_grouped_gemm_wasp_pipeline<T, std::void_t<decltype(T::IsWaspPipeline)>
 };
 
 // The grouped and single-tile launchers share the same final-stage handoff.
-template <typename FinalStore, typename Pipeline, typename Epilogue, bool PairedStages,
+template <typename FinalStore, typename Pipeline, typename Epilogue, bool PairedStages, bool FullTile = false,
           typename A, typename B, typename C, typename Args, typename Smem>
 CK_TILE_DEVICE void run_grouped_gemm_wasp_tile(const A* a, const B* b, C* dst, const Args& args,
                                               index_t row, index_t col, index_t num_loop, Smem* smem)
 {
     const auto* a_tile = a + long_index_t(row) * args.stride_As[0];
     const auto* b_tile = b + long_index_t(col) * args.stride_Bs[0];
+    // A complete tile can use tile-local bounds for loads and stores. Pitches
+    // still come from the descriptor, including when the output is padded.
+    const index_t rows = FullTile ? Pipeline::BlockGemmShape::kM : args.M;
+    const index_t cols = FullTile ? Pipeline::BlockGemmShape::kN : args.N;
+    if constexpr(FullTile)
+    {
+        dst += long_index_t(row) * args.stride_E + col;
+        row = col = 0;
+    }
     typename Pipeline::AccTile acc;
     auto compute = [&](const auto&... final_store) {
-        return Pipeline{}.run_raw_into(a_tile, args.stride_As[0], args.M - row,
-                                       b_tile, args.stride_Bs[0], args.N, col, num_loop,
+        return Pipeline{}.run_raw_into(a_tile, args.stride_As[0], rows - row,
+                                       b_tile, args.stride_Bs[0], cols, col, num_loop,
                                        acc, smem, final_store...);
     };
     if constexpr(!std::is_same_v<FinalStore, null_type>)
     {
-        const FinalStore store{dst, args.stride_E, args.M, args.N, row, col, smem};
+        const FinalStore store{dst, args.stride_E, rows, cols, row, col, smem};
         compute(store, std::bool_constant<PairedStages>{});
     }
     else
@@ -90,7 +99,7 @@ CK_TILE_DEVICE void run_grouped_gemm_wasp_tile(const A* a, const B* b, C* dst, c
             compute(null_type{}, std::true_type{});
         else
             compute();
-        Epilogue::store_raw(dst, args.stride_E, args.M, args.N, row, col, acc, smem);
+        Epilogue::store_raw(dst, args.stride_E, rows, cols, row, col, acc, smem);
     }
 }
 
@@ -1406,6 +1415,33 @@ struct GroupedGemmWaspKernel
                     blockIdx.x * TilePartitioner::NPerBlock);
     }
 
+    // For complete tiles, fold the origin into the pointers before the K loop.
+    // XOR permutes columns within each power-of-two row.
+    struct FullTileGrid
+    {
+        CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const) const
+        {
+            const auto* descs = reinterpret_cast<const TransKernelArg*>(
+                cast_pointer_to_generic_address_space(gemm_desc_const));
+            const auto col = grouped_gemm_wasp_full_grid_column(blockIdx.x, blockIdx.y, gridDim.x);
+            RunAtOrigin<true>(descs[blockIdx.z].group_karg,
+                        blockIdx.y * TilePartitioner::MPerBlock,
+                        col * TilePartitioner::NPerBlock);
+        }
+    };
+
+    // Complete N-fast parent tiles. The tail grid divides each parent into
+    // four quadrants while retaining the same global parent order.
+    CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const,
+                                   GroupedGemmWaspTileRange range) const
+    {
+        const auto* descs = reinterpret_cast<const TransKernelArg*>(
+            cast_pointer_to_generic_address_space(gemm_desc_const));
+        static_assert(TilePartitioner::MPerBlock == TilePartitioner::NPerBlock);
+        const auto tile = range.linear_origin<TilePartitioner::MPerBlock>(get_block_1d_id());
+        RunAtOrigin<true>(descs[tile.group].group_karg, tile.row, tile.col);
+    }
+
     CK_TILE_DEVICE void operator()(const void CK_TILE_CONSTANT_ADDRESS_SPACE* gemm_desc_const,
                                    GroupedGemmWaspTileRange range,
                                    GroupedGemmWaspTraversal traversal) const
@@ -1435,10 +1471,11 @@ struct GroupedGemmWaspKernel
         RunAtOrigin(kargs, i_m * TilePartitioner::MPerBlock, i_n * TilePartitioner::NPerBlock);
     }
 
+    template <bool FullTile = false>
     CK_TILE_DEVICE static void RunAtOrigin(const KernelArgs& kargs, index_t row_base, index_t col_base)
     {
         __shared__ char smem[GroupedKernel::GetSmemSize()];
-        run_grouped_gemm_wasp_tile<FinalStore, GemmPipeline, EpiloguePipeline, PairedStages>(
+        run_grouped_gemm_wasp_tile<FinalStore, GemmPipeline, EpiloguePipeline, PairedStages, FullTile>(
             static_cast<const ADataType*>(kargs.as_ptr[0]),
             static_cast<const BDataType*>(kargs.bs_ptr[0]),
             static_cast<CDataType*>(kargs.e_ptr),

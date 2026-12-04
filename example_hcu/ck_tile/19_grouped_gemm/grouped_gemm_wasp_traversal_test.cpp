@@ -71,12 +71,20 @@ int main()
     static_assert(grouped_gemm_wasp_early_b_loads(8, {}) == 0);
 
     using ck_tile::grouped_gemm_wasp_main_tiles;
-    using ck_tile::grouped_gemm_wasp_short_n_fast;
-    static_assert(grouped_gemm_wasp_short_n_fast(4, {2048, 2048, 768}));
-    static_assert(!grouped_gemm_wasp_short_n_fast(8, {2048, 2048, 768}));
-    static_assert(!grouped_gemm_wasp_short_n_fast(4, {2048, 2048, 512}));
-    static_assert(!grouped_gemm_wasp_short_n_fast(4, {4096, 2048, 768}));
-    static_assert(!grouped_gemm_wasp_short_n_fast(4, {2048, 4096, 768}));
+    using ck_tile::grouped_gemm_wasp_full_n_fast;
+    static_assert(grouped_gemm_wasp_full_n_fast(4, {2048, 2048, 768}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(8, {2048, 2048, 768}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(4, {2048, 2048, 512}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(4, {4096, 2048, 768}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(4, {2048, 4096, 768}));
+    static_assert(grouped_gemm_wasp_full_n_fast(8, {16384, 1536, 2048}));
+    static_assert(grouped_gemm_wasp_full_n_fast(4, {16384, 1536, 2048}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(16, {16384, 1536, 2048}));
+    static_assert(!grouped_gemm_wasp_full_n_fast(4, {16383, 1536, 2048}));
+    using ck_tile::grouped_gemm_wasp_full_grid_column;
+    static_assert(grouped_gemm_wasp_full_grid_column(0, 1, 8) == 2);
+    static_assert(grouped_gemm_wasp_full_grid_column(7, 3, 8) == 1);
+    static_assert(grouped_gemm_wasp_full_grid_column(4, 3, 6) == 4);
     using ck_tile::grouped_gemm_wasp_tail_tuned;
     static_assert(grouped_gemm_wasp_tail_tuned(4, {16384, 1536, 2048}));
     static_assert(grouped_gemm_wasp_tail_tuned(4, {8192, 3072, 4096}));
@@ -95,6 +103,11 @@ int main()
     {
         const int parent = tail.first_parent + block / 4;
         const auto pos = packet.tile_at(parent % (19 * 24), 19, 24);
+        const auto linear = tail.linear_origin<128>(block);
+        if(linear.group != parent / (19 * 24) ||
+           linear.row != ((parent / 24) % 19) * 256 + (block % 4) / 2 * 128 ||
+           linear.col != (parent % 24) * 256 + (block % 2) * 128)
+            return 1;
         const auto child = tail.origin<128>(block, packet);
         const auto whole = tail.origin<256>(block / 4, packet);
         if(child.group != parent / (19 * 24) || whole.group != child.group ||

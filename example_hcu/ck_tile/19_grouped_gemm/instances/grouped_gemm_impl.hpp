@@ -1082,24 +1082,29 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
             }
             const dim3 grids{static_cast<unsigned int>(block_count), 1, 1};
             const auto traversal = ck_tile::make_grouped_gemm_wasp_traversal(num_groups, common_shape);
+            const bool direct_n = GemmConfig::WaspFullTileRoutes
+                                      ? ck_tile::grouped_gemm_wasp_full_n_fast(num_groups, common_shape)
+                                      : ck_tile::grouped_gemm_wasp_short_n_fast(num_groups, common_shape);
             auto head = flat_grid_size;
             if constexpr(!GemmConfig::WaspPersistentTiles)
             {
-                if(ck_tile::grouped_gemm_wasp_short_n_fast(num_groups, common_shape))
+                if(ck_tile::grouped_gemm_wasp_tail_tuned(num_groups, common_shape))
+                    head = ck_tile::grouped_gemm_wasp_main_tiles(
+                        flat_grid_size, ck_tile::get_available_compute_units(s));
+                if(direct_n && head == flat_grid_size)
                 {
-                    // At short K use direct tile coordinates and finish the K loop before storing.
-                    using ShortKernel = ck_tile::GroupedGemmWaspKernel<Kernel, ck_tile::null_type, true>;
+                    // Complete tiles use direct N-fast coordinates and post-K stores.
+                    using FullKernel = ck_tile::GroupedGemmWaspKernel<Kernel, ck_tile::null_type, true>;
+                    using GridKernel = std::conditional_t<GemmConfig::WaspFullTileRoutes,
+                        typename FullKernel::FullTileGrid, FullKernel>;
                     const dim3 grid{static_cast<unsigned>(common_shape.n / GemmConfig::N_Tile),
                                     static_cast<unsigned>(common_shape.m / GemmConfig::M_Tile),
                                     static_cast<unsigned>(num_groups)};
                     return ck_tile::launch_kernel(s,
                         ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
-                            ShortKernel{}, grid, blocks, 0,
+                            GridKernel{}, grid, blocks, 0,
                             ck_tile::cast_pointer_to_constant_address_space(kargs_ptr)));
                 }
-                if(ck_tile::grouped_gemm_wasp_tail_tuned(num_groups, common_shape))
-                    head = ck_tile::grouped_gemm_wasp_main_tiles(
-                        flat_grid_size, ck_tile::get_available_compute_units(s));
             }
             return GemmEpilogue::LaunchWithStoreSchedule(common_shape.k, [&](auto final_store, auto paired_stages) {
                 using WaspKernel = std::conditional_t<GemmConfig::WaspPersistentTiles,
@@ -1129,6 +1134,20 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                         if(s.log_level_ > 0)
                             std::cout << "WASP main CTAs (256x256): " << head
                                       << ", tail CTAs (128x128): " << tail_count << std::endl;
+                        if constexpr(GemmConfig::WaspFullTileRoutes)
+                        {
+                            if(direct_n)
+                            {
+                                using Main = ck_tile::GroupedGemmWaspKernel<Kernel, ck_tile::null_type, true>;
+                                return ck_tile::launch_kernel(s,
+                                    ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
+                                        Main{}, dim3(head), blocks, 0, descs,
+                                        ck_tile::GroupedGemmWaspTileRange{0, mt, nt}),
+                                    ck_tile::make_kernel<tail_blocks.x, GemmConfig::kBlockPerCu>(
+                                        Tail{}, dim3(tail_count), tail_blocks, 0, descs,
+                                        ck_tile::GroupedGemmWaspTileRange{head, mt, nt}));
+                            }
+                        }
                         return ck_tile::launch_kernel(s,
                             ck_tile::make_kernel<blocks.x, GemmConfig::kBlockPerCu>(
                                 WaspKernel{}, dim3(head), blocks, 0, descs,
@@ -1502,4 +1521,19 @@ int run_gemm_example_prec_type(std::string a_layout, std::string b_layout, int a
         throw std::runtime_error("Unsupported data layout configuration for A and B tensors!");
     }
 #endif
+}
+
+// Both device-args providers use the same descriptor ABI and exact tile count.
+template <typename Config>
+int launch_grouped_gemm_prefill_wasp_config(void* args, int groups, int m, int n, int k,
+                                           hipStream_t stream)
+{
+    using T   = ck_tile::bf16_t;
+    using Row = ck_tile::tensor_layout::gemm::RowMajor;
+    using Col = ck_tile::tensor_layout::gemm::ColumnMajor;
+    const int tiles = groups * ck_tile::integer_divide_ceil(m, Config::M_Tile) *
+                      ck_tile::integer_divide_ceil(n, Config::N_Tile);
+    grouped_gemm_tileloop<Config, Row, Col, Row, T, T, float, T>(
+        ck_tile::stream_config{stream}, groups, args, {}, false, 0, tiles, {m, n, k});
+    return static_cast<int>(hipGetLastError());
 }

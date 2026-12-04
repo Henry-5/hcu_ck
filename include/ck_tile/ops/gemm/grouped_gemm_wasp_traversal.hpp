@@ -59,6 +59,22 @@ struct GroupedGemmWaspTileRange
         int group, row, col;
     };
 
+    // The full-tile split uses N-major parents with no packet lookup.
+    template <int Tile>
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    constexpr Origin linear_origin(int block) const
+    {
+        static_assert(Tile == 128 || Tile == 256);
+        constexpr int axis = 256 / Tile;
+        const int parent = first_parent + block / (axis * axis);
+        const int part = block % (axis * axis);
+        const int row = parent / n_tiles;
+        return {row / m_tiles, (row % m_tiles) * 256 + (part / axis) * Tile,
+                (parent % n_tiles) * 256 + (part % axis) * Tile};
+    }
+
     template <int Tile>
 #if defined(__HIPCC__)
     __host__ __device__
@@ -81,6 +97,15 @@ struct GroupedGemmWaspTileRange
     }
 };
 
+// The caller launches one x workgroup per N tile, so width is positive.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr unsigned grouped_gemm_wasp_full_grid_column(unsigned x, unsigned y, unsigned width)
+{
+    return (width & (width - 1)) == 0 ? x ^ ((2 * y) & (width - 1)) : x;
+}
+
 constexpr bool grouped_gemm_wasp_tail_tuned(int groups, GroupedGemmWaspShape shape)
 {
     return groups == 4 &&
@@ -91,6 +116,12 @@ constexpr bool grouped_gemm_wasp_tail_tuned(int groups, GroupedGemmWaspShape sha
 constexpr bool grouped_gemm_wasp_short_n_fast(int groups, GroupedGemmWaspShape shape)
 {
     return groups == 4 && shape.m == 2048 && shape.n == 2048 && shape.k == 768;
+}
+
+constexpr bool grouped_gemm_wasp_full_n_fast(int groups, GroupedGemmWaspShape shape)
+{
+    return grouped_gemm_wasp_short_n_fast(groups, shape) ||
+           ((groups == 4 || groups == 8) && shape.m == 16384 && shape.n == 1536 && shape.k == 2048);
 }
 
 // Q0 share of the four next-stage B loads, measured with the exact-grid

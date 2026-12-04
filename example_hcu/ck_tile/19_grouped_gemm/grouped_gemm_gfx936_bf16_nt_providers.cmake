@@ -7,6 +7,7 @@ set(HCU_GROUPED_GEMM_SMALL_M_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/instances/grouped_gemm_small_m_bf16_nt_device_args.cpp")
 set(HCU_GROUPED_GEMM_PREFILL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/instances/grouped_gemm_prefill_wasp_bf16_nt_device_args.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/instances/grouped_gemm_prefill_wasp_full_tiles_bf16_nt_device_args.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/instances/grouped_gemm_prefill_uniform256_bf16_nt_device_args.cpp")
 set(HCU_GROUPED_GEMM_SMALL_M_DEFINITION CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_SMALL_M_BF16_NT)
 set(HCU_GROUPED_GEMM_PREFILL_DEFINITION CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_PREFILL_WASP)

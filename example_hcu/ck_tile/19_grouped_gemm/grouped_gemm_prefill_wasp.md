@@ -6,7 +6,7 @@
 
 | 环节 | 当前实现 |
 |---|---|
-| 分派 | 顶层 selector 根据 gfx936、BF16 NT、统一且非空的分组、packed 输入约定和尺寸边界选择 WASP。进入 WASP 后按 256×256 输出 tile 数选择遍历。N tile 数至多 12 时线性遍历，超过 12 时默认按 8×8 分块蛇形遍历。13 至 16 个 N tile 且 K ≥ 6144 时，高瘦网格按长宽比及已有预取节奏选择 16×10 或最多 32×8 的 N 连续分块。默认每个 256×256 输出 tile 启动一个 CTA。A0705 和 A0921 还会根据当前 stream 的可用 CU 数选择是否把尾批四等分。[selector](../../../include/ck_tile/ops/gemm/grouped_gemm_selector.hpp#L365) · [WASP 启动](instances/grouped_gemm_impl.hpp#L1072) |
+| 分派 | 顶层 selector 根据 gfx936、BF16 NT、统一且非空的分组、packed 输入约定和尺寸边界选择 WASP。进入 WASP 后按 256×256 输出 tile 数选择遍历。N tile 数至多 12 时走完整行或整列，A0097 在行内用 XOR 排列列号。超过 12 时默认按 8×8 个输出 tile 分组做蛇形遍历。`13 ≤ nt ≤ 16` 且 K 至少 6144 时，按网格长宽比和 B 预取节奏为高瘦网格选 16×10 或32×8，边缘分组按剩余 tile 数处理。[分组选参](README.md#bf16-nt-prefill-的-wasp-tile-遍历)。两种方式均沿 tile 数较少的轴连续，同长时选 N。默认每个 256×256 输出 tile 启动一个 CTA。A0705 和 A0921 还会根据当前 stream 的可用 CU 数选择是否把尾批四等分。[selector](../../../include/ck_tile/ops/gemm/grouped_gemm_selector.hpp#L365) · [WASP 启动](instances/grouped_gemm_impl.hpp#L1072) |
 | 搬运 | 主批 CTA 每 stage 计算 256×256×64。4 个 producer 各搬 A 的 64×64，直接 GM→LDS。两个 K64 槽各 32 KiB。8 个 consumer 各负责 256M×32N，从 LDS 读 A，自己将 B 从 GM 预取到两套 VGPR。B 的 SRD 在每个 tile 入口构造，producer-A 的 SRD 关闭硬件 cache swizzle。producer 的 8 个 lane 地址在 tile 入口计算，K 循环用标量偏移推进。[A 地址与搬运](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L615) · [B 寄存器和分工](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1593) |
 | 稳态 K 循环 | 每个 K64 分为两次 K32 计算。两组 consumer 采用 C/C′ 错相，每个 wave 在 Q0 和 Q2 分批发出下一 stage 的 4 条 B load。默认 **0+4**，十四个已测的 G/M/N/K 组合采用 **1+3** 或 **2+2**。已知共同 K 是 128 的正整数倍时，producer 按两个 LDS 槽展开，两组 consumer 只在首末 stage 做 mid，每个 stage 都做 end。其余情况每轮保留 mid 和 end。consumer 用 `vmcnt` 等待自己的 B 到达 VGPR，producer 在 end 前等下一槽 A 的 DMA 完成。[consumer 的 Q0/Q2](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1016) · [producer 的等待](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1539) |
 | 输出 | 每个 consumer 按 16 行把 FP32 累加值做 RNE 转换并写入自己的 4 KiB LDS 区域。每满 64×32 个 BF16，wave 按输出行序读回并做 4 次 128 位宽写。完整的 256×32 共 16 次 wave 级宽写。8 个 consumer 共用 32 KiB，每个 wave 独占其中一段。[LDS 微块与向量写出](grouped_gemm_wasp_epilogue.hpp#L126) |
@@ -38,12 +38,24 @@ A0705（G=4、M=16384、N=1536、K=2048）和 A0921（G=4、M=8192、N=3072、K=
 
 启动逻辑只在这两种实测 shape 使用切分，并要求至少一整轮主 CTA，且剩余父块的所有象限可在一轮 CU 中排下。A0921 在 64-CU stream 上恰好填满 24 轮。实测只发一次 1536 CTA，完整输出通过校验。[实际 dispatch](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/dispatch.csv) · [64-CU 校验](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/mask.log)
 
-GPU6 对照沿用集成前的双槽、0+4、去稳态 mid 和融合宽写。每批做 48 轮交错计时，再反转后端顺序重测。下表为两批吞吐均值，集成后数值取公共 selector 入口，计时包含整组的两次 launch。[逐批吞吐](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/results.csv) · [全输出和保护区校验](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/forward.log)
+11 月 25 日的 GPU6 切尾对照沿用集成前的双槽、0+4、去稳态 mid 和融合宽写。每批做 48 轮交错计时，再反转后端顺序重测。下表为两批吞吐均值，集成后数值取公共 selector 入口，计时包含整组的两次 launch。[逐批吞吐](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/results.csv) · [全输出和保护区校验](../../../../ggemm/profile/wasp_tail_split_gpu6_20261125/forward.log)
 
 | Shape | 整 tile TFLOPS | 切尾批 TFLOPS | 提升 | 较快 tuned Lt TFLOPS | CK / 较快 Lt |
 |---|---:|---:|---:|---:|---:|
 | A0705 | 332.62 | 339.07 | +1.94% | 344.87 | 98.32% |
 | A0921 | 372.48 | 381.29 | +2.37% | 382.26 | 99.75% |
+
+### 短 N 的三组完整 tile
+
+A0701 和 A0705 每行有六个 N tile。A0701 的矩形遍历对照均慢于整行 N 连续。两组均将 256×256 主块的原点折入 A、B、C 指针，按完整块的边界启动 WASP，在 K 循环之后宽写。A0705 在 80 个 CU 上保留 1520 个主 CTA 和 64 个尾 CTA，小 CTA 仍在最后 K16 写回。A0097 在同一行内用 `x ^ ((2*y) & (nt-1))` 选列，保持每行八列各遍历一次。[遍历对照](../../../../ggemm/prefill_nt_midband_gpu6_z0B1OJ/sweep701.log) · [主块与尾块对照](../../../../ggemm/prefill_nt_midband_gpu6_z0B1OJ/final3/split.log) · [实际 grid](../../../../ggemm/prefill_nt_midband_gpu6_z0B1OJ/final3/edges.log)
+
+GPU6 在每组相同的缓冲区上轮换 CK、tuned Matmul、tuned GroupedGEMM。比值取 CK 吞吐除以同批较快 Lt 吞吐，下表三组的较快 Lt 都是 Matmul。改动前列取自此前的 36 轮复测，其余三列取自最终构建的独立 60 轮复测。[改动前数据](../../../../ggemm/prefill_nt_midband_gpu6_z0B1OJ/outside_repeat.csv) · [最终复测日志](../../../../ggemm/prefill_nt_midband_gpu6_z0B1OJ/final3/hold-published.log)
+
+| Shape | 改动前 CK / Lt | 最终 CK TFLOPS | 同场较快 Lt TFLOPS | 最终 CK / Lt |
+|---|---:|---:|---:|---:|
+| A0097 | 0.9922× | 203.68 | 203.36 | 1.0016× |
+| A0701 | 0.9985× | 350.42 | 345.11 | 1.0154× |
+| A0705 | 0.9877× | 347.42 | 344.95 | 1.0071× |
 
 ### Consumer 的行距编码
 
@@ -55,12 +67,13 @@ NT 下 B 按 `B[n,k]` 访问，真实字节行距取自描述符的 `stride_B ×
 
 | 启动条件 | LDS 重排和宽写发生在哪 |
 |---|---|
-| A0097，G=4、M=N=2048、K=768，常规 exact grid | 用三维 CTA 网格直接定位输出块。x 是 N tile，y 是 M tile，z 是 group。每个 CTA 完成 12 个 K64 stage 之后，经 LDS 重排用 `buffer_store_dwordx4` 写回。 |
+| A0097，G=4、M=N=2048、K=768，常规 exact grid | 三维 grid 的 y 选 M tile，z 选 group。每行内按 `x ^ ((2*y) & 7)` 选 N tile，8 个列位置各覆盖一次。每个 CTA 完成 12 个 K64 stage 之后，经 LDS 重排用 `buffer_store_dwordx4` 写回。 |
+| A0701、A0705，G=8 或 4、M=16384、N=1536、K=2048 | N 连续。256×256 主块将坐标先折入 A、B、C 指针，用块内边界计算，在 K 后宽写。A0705 的 128×128 尾块在最后 K16 交错写回。 |
 | 其余已知共同 K 为偶数个 K64 stage、K 取 512、8192 以外的值 | 两组 consumer 在最后一道 end barrier 前读完 slot 1 的 A。最后 K16 的每个 M16 子块完成时就转换并写入 slot 0，四个子块凑满 64 行后发 `buffer_store_dwordx4`。采用 128×128 尾批切分时，小 CTA 也用同一条宽写。 |
 | K=8192 | 同样与最后 K16 交错，完整 64 行块用 `buffer_store_dwordx4`。A1178 和 A1177 在同场各 14 轮对照中，融合 buffer 宽写分别为 364.59、361.00 TFLOPS，融合 global 宽写分别为 339.67、339.96 TFLOPS。[两种融合宽写对照](../../../../ggemm/profile/wasp_consumer_epilogue_gpu6_20261125/stores_large.log) |
 | K=512、奇数个 K64 stage 或没有共同 K | 保留 post-K 同步，在主循环之后分四个 64 行块写回。完整块用 `buffer_store_dwordx4`，M 尾块按行检查后做 global 宽写。K=512 的代表用例在这条路径上更快。[K512 分块与融合写回对照](../../../../ggemm/profile/wasp_consumer_epilogue_gpu6_20261125/regular.log) |
 
-WASP 先匹配 A0097 的完整 G/M/N/K，其他形状按共同 K 选择写回调度。完整的 64×32 输出块在字节跨度可用 32 位 buffer 描述符表示时走 buffer 宽写；其余块保留带边界检查的 global 宽写。此前验证的四个整 tile 版本均为零 spill、零 scratch。通用 post-K 和双槽 post-K 各用 248 个 VGPR，双槽融合 buffer store 用 252 个，双槽融合 global store 用 251 个。奇数 stage 和不完整 M 块在公共 API 做过独立校验。[写回选型](grouped_gemm_wasp_epilogue.hpp#L252) · [末轮计算与屏障](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1110) · [边界校验](../../../../ggemm/profile/wasp_consumer_epilogue_gpu6_20261125/edges.log)
+WASP 对 A0097、A0701、A0705 按运行时 G/M/N/K 选择完整 tile 路径，其他形状按共同 K 选择写回调度。完整的 64×32 输出块在字节跨度可用 32 位 buffer 描述符表示时走 buffer 宽写；其余块保留带边界检查的 global 宽写。此前验证的四个整 tile 版本均为零 spill、零 scratch。通用 post-K 和双槽 post-K 各用 248 个 VGPR，双槽融合 buffer store 用 252 个，双槽融合 global store 用 251 个。奇数 stage 和不完整 M 块在公共 API 做过独立校验。[写回选型](grouped_gemm_wasp_epilogue.hpp#L252) · [末轮计算与屏障](../../../include/ck_tile/ops/gemm/pipeline/gemm_pipeline_ag_bg_cr_wasp.hpp#L1110) · [边界校验](../../../../ggemm/profile/wasp_consumer_epilogue_gpu6_20261125/edges.log)
 
 ### 双槽展开和稳态同步
 
